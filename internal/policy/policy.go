@@ -31,6 +31,7 @@ const (
 	DefaultOAuthMaxTTL = 5 * time.Minute
 	TypNaming          = "jkt-s256+jwt"
 	TypDPoP            = "dpop+jwt"
+	TypClientAuth      = "client-authentication+jwt" // RFC 10070
 )
 
 // RefusedError is a signature the key's policy does not allow.
@@ -212,20 +213,23 @@ func clientAssertion(s Signing, header, claims map[string]any) (map[string]any, 
 	if cfg == nil || cfg.ClientID == "" {
 		return nil, refuse("key %s has no OAuth client config", s.KeyName)
 	}
-	if t, ok := header["typ"]; ok && t != "JWT" {
-		return nil, refuse("a client assertion's typ is JWT")
+	if len(cfg.Issuers) == 0 {
+		return nil, refuse("key %s has no issuers; an assertion's aud must be the authorization server's issuer (RFC 10070): agentkey oauth set %s %s --issuer URL", s.KeyName, s.Identity.Name, s.KeyName)
+	}
+	if t, ok := header["typ"]; ok && t != TypClientAuth {
+		return nil, refuse("a client assertion's typ is %s", TypClientAuth)
 	}
 	if claims["iss"] != cfg.ClientID || claims["sub"] != cfg.ClientID {
 		return nil, refuse("iss and sub must both be the client_id %q", cfg.ClientID)
 	}
-	auds, err := audiences(claims["aud"])
-	if err != nil {
-		return nil, err
+	// RFC 10070: aud is the issuer identifier of the server, as its sole value. An issuer, and not
+	// a token endpoint taken from server metadata, is what stops audience injection.
+	aud, ok := claims["aud"].(string)
+	if !ok {
+		return nil, refuse("aud must be a single issuer identifier (a string)")
 	}
-	for _, a := range auds {
-		if !contains(cfg.Audiences, a) {
-			return nil, refuse("aud %q is not allowed for client %s", a, cfg.ClientID)
-		}
+	if !contains(cfg.Issuers, aud) {
+		return nil, refuse("aud %q is not an issuer of client %s", aud, cfg.ClientID)
 	}
 	exp, ok := jose.NumericDate(claims, "exp")
 	if !ok {
@@ -247,7 +251,7 @@ func clientAssertion(s Signing, header, claims map[string]any) (map[string]any, 
 	if err := jti(claims); err != nil {
 		return nil, err
 	}
-	return map[string]any{"typ": "JWT", "kid": s.JWK.Thumbprint()}, nil
+	return map[string]any{"typ": TypClientAuth, "kid": s.JWK.Thumbprint()}, nil
 }
 
 // --- dpop ----------------------------------------------------------------------------------------
@@ -351,26 +355,6 @@ func holds(s Signing, purpose string, j jose.JWK) bool {
 		}
 	}
 	return false
-}
-
-func audiences(v any) ([]string, error) {
-	switch a := v.(type) {
-	case string:
-		return []string{a}, nil
-	case []any:
-		var out []string
-		for _, x := range a {
-			s, ok := x.(string)
-			if !ok {
-				return nil, refuse("aud entries must be strings")
-			}
-			out = append(out, s)
-		}
-		if len(out) > 0 {
-			return out, nil
-		}
-	}
-	return nil, refuse("aud is required")
 }
 
 func sameURL(a, b string) bool {

@@ -9,8 +9,8 @@
 //	agentkey aauth import ID DIR            (a durable.key + enrollment.json folder)
 //	agentkey aauth rekey ID --code CODE [--store auto|secure-enclave|file]
 //	agentkey aauth servers ID [list|add|remove|set] [URL...]
-//	agentkey oauth assertion ID [--key K] [--audience A] | oauth jwks ID [--key K]
-//	agentkey oauth set ID KEY [--client-id ID] [--audience A]... [--max-lifetime D]
+//	agentkey oauth assertion ID [--key K] [--issuer I] | oauth jwks ID [--key K]
+//	agentkey oauth set ID KEY [--client-id ID] [--issuer I]... [--max-lifetime D]
 //	agentkey grant ID --client NAME [--scope S]... [--out FILE]
 //	agentkey revoke ID --client NAME
 //	agentkey retire ID [--yes]
@@ -918,8 +918,8 @@ func (c *cli) keyCreate(args []string) error {
 	ks := storeFlags(fs)
 	clientID := fs.String("client-id", "", "oauth-client: the client_id")
 	maxLifetime := fs.Duration("max-lifetime", 5*time.Minute, "oauth-client: longest assertion lifetime")
-	var audiences, origins multi
-	fs.Var(&audiences, "audience", "oauth-client: an allowed aud (repeatable)")
+	var issuers, origins multi
+	fs.Var(&issuers, "issuer", "oauth-client: the issuer identifier of an authorization server the key is registered with (repeatable)")
 	fs.Var(&origins, "origin", "dpop: an allowed htu origin, scheme://host[:port] (repeatable)")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -933,8 +933,13 @@ func (c *cli) keyCreate(args []string) error {
 	}
 	switch *purpose {
 	case identity.PurposeOAuthClient:
-		if *clientID == "" || len(audiences) == 0 {
-			return usageError("an oauth-client key needs --client-id and at least one --audience")
+		if *clientID == "" || len(issuers) == 0 {
+			return usageError("an oauth-client key needs --client-id and at least one --issuer")
+		}
+		for _, i := range issuers {
+			if err := identity.ValidateIssuer(i); err != nil {
+				return err
+			}
 		}
 	case identity.PurposeDPoP:
 		if len(origins) == 0 {
@@ -973,7 +978,7 @@ func (c *cli) keyCreate(args []string) error {
 		if id.OAuth == nil {
 			id.OAuth = map[string]*identity.OAuthClient{}
 		}
-		id.OAuth[pos[1]] = &identity.OAuthClient{ClientID: *clientID, Audiences: audiences,
+		id.OAuth[pos[1]] = &identity.OAuthClient{ClientID: *clientID, Issuers: issuers,
 			MaxLifetime: identity.Duration{Duration: *maxLifetime}}
 	case identity.PurposeDPoP:
 		if id.DPoP == nil {
@@ -1091,16 +1096,16 @@ func (c *cli) oauth(args []string) error {
 	case "assertion":
 		fs := flag.NewFlagSet("assertion", flag.ContinueOnError)
 		key := fs.String("key", "", "the oauth-client key (default: the identity's only one)")
-		aud := fs.String("audience", "", "the aud (default: the key's only allowed audience)")
+		iss := fs.String("issuer", "", "the issuer identifier of the server the assertion is for (default: the key's only issuer)")
 		asJSON := fs.Bool("json", false, "print the full answer")
 		pos, err := parse(fs, args[1:])
 		if err != nil {
 			return err
 		}
-		if err := want(pos, 1, "oauth assertion ID [--key K] [--audience A]"); err != nil {
+		if err := want(pos, 1, "oauth assertion ID [--key K] [--issuer I]"); err != nil {
 			return err
 		}
-		a, err := oauth.New(core.New(c.ids)).ClientAssertion(pos[0], *key, *aud)
+		a, err := oauth.New(core.New(c.ids)).ClientAssertion(pos[0], *key, *iss)
 		if err != nil {
 			return err
 		}
@@ -1132,13 +1137,13 @@ func (c *cli) oauth(args []string) error {
 		fs := flag.NewFlagSet("set", flag.ContinueOnError)
 		clientID := fs.String("client-id", "", "the client_id the authorization server assigned")
 		maxLifetime := fs.Duration("max-lifetime", 0, "longest assertion lifetime")
-		var audiences multi
-		fs.Var(&audiences, "audience", "an allowed aud (repeatable; replaces the list)")
+		var issuers multi
+		fs.Var(&issuers, "issuer", "the issuer identifier of an authorization server the key is registered with (repeatable; replaces the list)")
 		pos, err := parse(fs, args[1:])
 		if err != nil {
 			return err
 		}
-		if err := want(pos, 2, "oauth set ID KEY [--client-id ID] [--audience A]... [--max-lifetime D]"); err != nil {
+		if err := want(pos, 2, "oauth set ID KEY [--client-id ID] [--issuer I]... [--max-lifetime D]"); err != nil {
 			return err
 		}
 		id, err := identity.Load(c.ids, pos[0])
@@ -1159,8 +1164,13 @@ func (c *cli) oauth(args []string) error {
 		if *clientID != "" {
 			cfg.ClientID = *clientID
 		}
-		if len(audiences) > 0 {
-			cfg.Audiences = audiences
+		for _, i := range issuers {
+			if err := identity.ValidateIssuer(i); err != nil {
+				return err
+			}
+		}
+		if len(issuers) > 0 {
+			cfg.Issuers, cfg.Audiences = issuers, nil
 		}
 		if *maxLifetime > 0 {
 			cfg.MaxLifetime = identity.Duration{Duration: *maxLifetime}
@@ -1168,7 +1178,10 @@ func (c *cli) oauth(args []string) error {
 		if err := id.Save(); err != nil {
 			return err
 		}
-		c.say("Key %s of identity %s: client_id %s, audiences %s", pos[1], id.Name, cfg.ClientID, strings.Join(cfg.Audiences, ", "))
+		c.say("Key %s of identity %s: client_id %s, issuers %s", pos[1], id.Name, cfg.ClientID, strings.Join(cfg.Issuers, ", "))
+		if len(cfg.Issuers) == 0 {
+			c.say("It signs nothing until it has an issuer: --issuer URL")
+		}
 		return nil
 	}
 	return usage

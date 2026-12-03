@@ -2,9 +2,14 @@
 // authentication (RFC 7523 §2.2, RFC 7521, OpenID Connect Core §9), and the JWKS a client
 // registers with its authorization server.
 //
-// It builds the assertion from the key's OAuth settings (client_id, allowed audiences, maximum
-// lifetime) and has the core sign it, so the oauth-client policy applies: iss = sub = client_id,
-// aud in the allowed list, a short exp, a fresh jti.
+// It builds the assertion from the key's OAuth settings (client_id, the issuers of the servers it
+// is registered with, maximum lifetime) and has the core sign it, so the oauth-client policy
+// applies: iss = sub = client_id, aud = one issuer identifier as the sole value (RFC 10070), typ
+// client-authentication+jwt, a short exp, a fresh jti.
+//
+// The caller must name the issuer of the server it sends the assertion to, never a value from that
+// server's metadata such as its token endpoint: when one key is registered with several servers,
+// that choice is what stops audience injection (formal/README.md).
 package oauth
 
 import (
@@ -17,13 +22,14 @@ import (
 	"github.com/shashimalcse/agentkey/internal/core"
 	"github.com/shashimalcse/agentkey/internal/identity"
 	"github.com/shashimalcse/agentkey/internal/jose"
+	"github.com/shashimalcse/agentkey/internal/policy"
 )
 
 // DefaultLifetime of an assertion, unless the key's max_lifetime is shorter.
 const DefaultLifetime = 60 * time.Second
 
 // InputError is a request the module can't serve as asked (an unknown or ambiguous key or
-// audience). The API maps it to 400.
+// issuer). The API maps it to 400.
 type InputError struct{ Reason string }
 
 func (e *InputError) Error() string { return e.Reason }
@@ -43,7 +49,7 @@ type Assertion struct {
 	ExpiresAt int64  `json:"expires_at"`
 	Key       string `json:"key"`
 	ClientID  string `json:"client_id"`
-	Audience  string `json:"audience"`
+	Issuer    string `json:"issuer"` // the aud
 	// AssertionType is the client_assertion_type to send with it.
 	AssertionType string `json:"client_assertion_type"`
 }
@@ -51,9 +57,9 @@ type Assertion struct {
 // AssertionType is RFC 7523's client_assertion_type for JWT assertions.
 const AssertionType = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 
-// ClientAssertion signs an assertion for the identity's oauth-client key. key may be empty when
-// the identity has one oauth-client key, audience when the key allows one audience.
-func (m *Module) ClientAssertion(name, key, audience string) (*Assertion, error) {
+// ClientAssertion signs an assertion for the authorization server whose issuer identifier is
+// issuer. key may be empty when the identity has one oauth-client key, issuer when the key has one.
+func (m *Module) ClientAssertion(name, key, issuer string) (*Assertion, error) {
 	id, _, err := m.Core.Identity(name)
 	if err != nil {
 		return nil, err
@@ -66,11 +72,15 @@ func (m *Module) ClientAssertion(name, key, audience string) (*Assertion, error)
 	if cfg == nil || cfg.ClientID == "" {
 		return nil, &InputError{Reason: fmt.Sprintf("key %s has no OAuth client_id (agentkey oauth set %s %s --client-id ID)", key, name, key)}
 	}
-	if audience == "" {
-		if len(cfg.Audiences) != 1 {
-			return nil, &InputError{Reason: fmt.Sprintf("key %s allows %d audiences; name one: %s", key, len(cfg.Audiences), strings.Join(cfg.Audiences, ", "))}
+	if issuer == "" {
+		switch len(cfg.Issuers) {
+		case 0:
+			return nil, &InputError{Reason: fmt.Sprintf("key %s has no issuers (agentkey oauth set %s %s --issuer URL)", key, name, key)}
+		case 1:
+			issuer = cfg.Issuers[0]
+		default:
+			return nil, &InputError{Reason: fmt.Sprintf("key %s is registered with %d issuers; name one: %s", key, len(cfg.Issuers), strings.Join(cfg.Issuers, ", "))}
 		}
-		audience = cfg.Audiences[0]
 	}
 	lifetime := DefaultLifetime
 	if cfg.MaxLifetime.Duration > 0 && cfg.MaxLifetime.Duration < lifetime {
@@ -80,14 +90,14 @@ func (m *Module) ClientAssertion(name, key, audience string) (*Assertion, error)
 	jti := make([]byte, 16)
 	rand.Read(jti)
 	exp := now.Add(lifetime).Unix()
-	jws, err := m.Core.SignJWS(name, key, map[string]any{"typ": "JWT"}, map[string]any{
-		"iss": cfg.ClientID, "sub": cfg.ClientID, "aud": audience,
+	jws, err := m.Core.SignJWS(name, key, map[string]any{"typ": policy.TypClientAuth}, map[string]any{
+		"iss": cfg.ClientID, "sub": cfg.ClientID, "aud": issuer,
 		"iat": now.Unix(), "exp": exp, "jti": jose.B64.EncodeToString(jti),
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Assertion{Assertion: jws, ExpiresAt: exp, Key: key, ClientID: cfg.ClientID, Audience: audience,
+	return &Assertion{Assertion: jws, ExpiresAt: exp, Key: key, ClientID: cfg.ClientID, Issuer: issuer,
 		AssertionType: AssertionType}, nil
 }
 

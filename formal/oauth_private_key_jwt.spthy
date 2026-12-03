@@ -1,0 +1,193 @@
+theory OAuthPrivateKeyJWT
+begin
+
+/*
+ * OAuth private_key_jwt client authentication (RFC 7523 §2.2) with the client key held by
+ * agentkey, and the audience injection attack class (Hosseyni, Küsters, Würtele, "Audience
+ * Injection Attacks", ePrint 2025/629) that RFC 10070 fixes.
+ *
+ * Who is who:
+ *   - An agent with client_id C. Its key lives in agentkey; the agent asks agentkey for an
+ *     assertion and sends it to an authorization server.
+ *   - agentkey signs <'ca', C, aud, jti> only for an aud on the key's allowlist (the oauth-client
+ *     policy). The allowlist is set when the key is registered with a server.
+ *   - Authorization servers: honest ones publish authentic metadata; the attacker runs others with
+ *     any metadata it likes. An issuer identifier is validated by the client (RFC 8414 §3.3), so
+ *     it is the server's own name; other metadata values (the token endpoint) are not.
+ *
+ * Flags (tamarin-prover --defines=FLAG), two for each side of the protection:
+ *   ALLOWLIST_ISSUER  agentkey's allowlist for a key holds the issuers of the servers it is
+ *                     registered with. Without it: the token endpoint value from each server's
+ *                     metadata, which agentkey's config allows today (`audiences`).
+ *   AGENT_ISSUER      the agent asks for the issuer of the server it is sending to (RFC 10070).
+ *                     Without it: that server's token endpoint value from its metadata.
+ *   AS_STRICT         honest servers accept only their issuer as aud (RFC 10070). Without it they
+ *                     also accept their token endpoint URL (RFC 7523, most servers today).
+ *   KEY_PER_AS        each key is registered with one server only. Without it a key (and its
+ *                     client_id) may be registered with several, as with OAuth Client ID Metadata
+ *                     Documents.
+ *
+ * Not modelled: time (exp, iat), typ, the rest of the token request and response.
+ */
+
+builtins: signing
+functions: tok/1   // tok(X): the URL of server X's token endpoint; public, like every URL
+
+/* ---------------------------------------------------------------- servers */
+
+// Each server is either honest or run by the attacker (restriction one_role).
+rule AS_Honest:
+    [ ]
+  --[ Server($X), HonestServer($X) ]->
+    [ !Honest($X), !Metadata($X, tok($X)) ]
+
+// The attacker's server publishes whatever token endpoint value it likes.
+rule AS_Dishonest:
+    [ In(te) ]
+  --[ Server($X), DishonestServer($X) ]->
+    [ !Dishonest($X), !Metadata($X, te) ]
+
+/* ---------------------------------------------------------------- agentkey */
+
+rule Key_Create:
+    [ Fr(~k) ]
+  --[ KeyCreated(~k, $C) ]->
+    [ !Key(~k, $C), Out(pk(~k)) ]
+
+// Registering the key with server X (done by the person setting up the agent): X learns C's
+// public key, and agentkey's allowlist for the key gains an audience value for X.
+#ifdef ALLOWLIST_ISSUER
+rule Register:
+    [ !Key(k, C), !Metadata(X, te) ]
+  --[ Registered(k, X, X), RegisterOnce(X, C) ]->
+    [ !Registration(X, C, pk(k)), !AgentAt(k, X), !Allowed(k, X) ]
+#else
+rule Register:
+    [ !Key(k, C), !Metadata(X, te) ]
+  --[ Registered(k, X, te), RegisterOnce(X, C) ]->
+    [ !Registration(X, C, pk(k)), !AgentAt(k, X), !Allowed(k, te) ]
+#endif
+
+/* ---------------------------------------------------------------- the honest agent */
+
+// The audience the agent asks for when it talks to server X.
+#ifdef AGENT_ISSUER
+rule Agent_Audience:
+    [ !Metadata(X, te) ] --> [ !AgentAud(X, X) ]
+#else
+rule Agent_Audience:
+    [ !Metadata(X, te) ] --> [ !AgentAud(X, te) ]
+#endif
+
+// agentkey signs only if that audience is on the key's allowlist. To an honest server the
+// assertion goes over TLS; to the attacker's server, in the clear.
+rule Agent_Assert_Honest:
+    [ !Key(k, C), !AgentAt(k, X), !Honest(X), !AgentAud(X, aud), !Allowed(k, aud), Fr(~j) ]
+  --[ Intend(C, X, ~j), Signed(k, C, aud, ~j) ]->
+    [ Secure(X, <<'ca', C, aud, ~j>, sign(<'ca', C, aud, ~j>, k)>) ]
+
+rule Agent_Assert_Dishonest:
+    [ !Key(k, C), !AgentAt(k, X), !Dishonest(X), !AgentAud(X, aud), !Allowed(k, aud), Fr(~j) ]
+  --[ Intend(C, X, ~j), Signed(k, C, aud, ~j) ]->
+    [ Out(<<'ca', C, aud, ~j>, sign(<'ca', C, aud, ~j>, k)>) ]
+
+/* ---------------------------------------------------------------- the attacker's powers */
+
+// The agent process is taken over: the attacker calls agentkey directly, with any jti and any
+// audience on the allowlist (the policy refuses the rest).
+rule Agent_Takeover:
+    [ !Key(k, C) ]
+  --[ Takeover(C) ]->
+    [ !Oracle(k, C) ]
+
+rule Oracle_Sign:
+    [ !Oracle(k, C), !Allowed(k, aud), In(j) ]
+  --[ Signed(k, C, aud, j) ]->
+    [ Out(<<'ca', C, aud, j>, sign(<'ca', C, aud, j>, k)>) ]
+
+// The private key leaks (not possible for Secure Enclave keys; here to show the lemmas' limits).
+rule Key_Reveal:
+    [ !Key(k, C) ]
+  --[ Reveal(C) ]->
+    [ Out(k) ]
+
+/* ---------------------------------------------------------------- honest servers verify */
+
+rule AS_Accept_Issuer_TLS:
+    [ Secure(X, <<'ca', C, X, j>, s>), !Honest(X), !Registration(X, C, pkk) ]
+  --[ Eq(verify(s, <'ca', C, X, j>, pkk), true), Accept(X, C, j) ]->
+    [ ]
+
+rule AS_Accept_Issuer_Net:
+    [ In(<<'ca', C, X, j>, s>), !Honest(X), !Registration(X, C, pkk) ]
+  --[ Eq(verify(s, <'ca', C, X, j>, pkk), true), Accept(X, C, j) ]->
+    [ ]
+
+#ifdef AS_STRICT
+#else
+rule AS_Accept_TokenEndpoint_TLS:
+    [ Secure(X, <<'ca', C, tok(X), j>, s>), !Honest(X), !Registration(X, C, pkk) ]
+  --[ Eq(verify(s, <'ca', C, tok(X), j>, pkk), true), Accept(X, C, j) ]->
+    [ ]
+
+rule AS_Accept_TokenEndpoint_Net:
+    [ In(<<'ca', C, tok(X), j>, s>), !Honest(X), !Registration(X, C, pkk) ]
+  --[ Eq(verify(s, <'ca', C, tok(X), j>, pkk), true), Accept(X, C, j) ]->
+    [ ]
+#endif
+
+/* ---------------------------------------------------------------- restrictions */
+
+restriction equality:
+  "All x y #i. Eq(x, y)@i ==> x = y"
+
+restriction one_role:
+  "All X #i #j. Server(X)@i & Server(X)@j ==> #i = #j"
+
+// A server holds one key per client_id.
+restriction one_key_per_client:
+  "All X C #i #j. RegisterOnce(X, C)@i & RegisterOnce(X, C)@j ==> #i = #j"
+
+// The server's jti replay cache.
+restriction replay_cache:
+  "All X C j #i #k. Accept(X, C, j)@i & Accept(X, C, j)@k ==> #i = #k"
+
+#ifdef KEY_PER_AS
+restriction key_per_as:
+  "All k X Y a b #i #j. Registered(k, X, a)@i & Registered(k, Y, b)@j ==> X = Y"
+#endif
+
+/* ---------------------------------------------------------------- lemmas */
+
+// Sanity: an honest agent can authenticate to an honest server.
+lemma executable:
+  exists-trace
+  "Ex X C j #i #t. Accept(X, C, j)@i & Intend(C, X, j)@t
+     & not (Ex #o. Takeover(C)@o) & not (Ex #r. Reveal(C)@r)"
+
+// G2: a server accepts an assertion for C only if C's agent made it for that server.
+// Sanity: a taken-over agent does get assertions accepted, so the takeover lemmas aren't vacuous.
+lemma takeover_executable:
+  exists-trace
+  "Ex X C j #i #o. Accept(X, C, j)@i & Takeover(C)@o
+     & not (Ex #t. Intend(C, X, j)@t) & not (Ex #r. Reveal(C)@r)"
+
+lemma client_authentication:
+  "All X C j #i. Accept(X, C, j)@i ==>
+       (Ex #t. Intend(C, X, j)@t & #t < #i)
+     | (Ex #o. Takeover(C)@o)
+     | (Ex #r. Reveal(C)@r)"
+
+// G3: even with the agent taken over, every accepted assertion came out of agentkey ...
+lemma no_forgery:
+  "All X C j #i. Accept(X, C, j)@i ==>
+       (Ex k aud #s. Signed(k, C, aud, j)@s & #s < #i)
+     | (Ex #r. Reveal(C)@r)"
+
+// G3: ... with the audience configured for the server that accepted it.
+lemma takeover_scope:
+  "All X C j #i. Accept(X, C, j)@i ==>
+       (Ex k aud #s #g. Signed(k, C, aud, j)@s & Registered(k, X, aud)@g)
+     | (Ex #r. Reveal(C)@r)"
+
+end

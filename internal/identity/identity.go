@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -84,9 +85,30 @@ func (a *AAuth) endpoint(p, def string) string {
 
 // OAuthClient parameterizes an oauth-client key's policy.
 type OAuthClient struct {
-	ClientID    string   `toml:"client_id"`
-	Audiences   []string `toml:"audiences"`
+	ClientID string `toml:"client_id"`
+	// Issuers are the issuer identifiers (RFC 8414) of the authorization servers the key is
+	// registered with. An assertion's aud is exactly one of them (RFC 10070).
+	Issuers     []string `toml:"issuers"`
 	MaxLifetime Duration `toml:"max_lifetime,omitempty"` // default 5m
+	// Audiences is the setting before RFC 10070 (token endpoint URLs allowed as aud). A key that
+	// still has it and no issuers signs nothing until issuers are set.
+	Audiences []string `toml:"audiences,omitempty"`
+}
+
+// ValidateIssuer checks that s has the form of an issuer identifier (RFC 8414 §2): an https URL
+// with no query or fragment, or http on a loopback host for local testing.
+func ValidateIssuer(s string) error {
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(s, "#") {
+		return fmt.Errorf("issuer %q: use the server's issuer identifier, an https URL with no query or fragment", s)
+	}
+	switch h := u.Hostname(); {
+	case u.Scheme == "https":
+	case u.Scheme == "http" && (h == "localhost" || h == "127.0.0.1" || h == "::1"):
+	default:
+		return fmt.Errorf("issuer %q: must be https (http only on localhost)", s)
+	}
+	return nil
 }
 
 // DPoP parameterizes a dpop key's policy.

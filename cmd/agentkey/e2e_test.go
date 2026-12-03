@@ -306,23 +306,23 @@ func endToEnd(t *testing.T, alg, store string) {
 	}
 
 	// --- OAuth client assertions and DPoP proofs through the core ------------------------------------
-	w.cmd("key", "create", "agent", "gh", "--purpose", "oauth-client", "--client-id", "agent-1", "--audience", "https://as.example/token", "--store", store)
+	w.cmd("key", "create", "agent", "gh", "--purpose", "oauth-client", "--client-id", "agent-1", "--issuer", "https://as.example", "--store", store)
 	w.cmd("key", "create", "agent", "dp", "--purpose", "dpop", "--origin", "https://api.example", "--store", store)
 	assertion := func(aud string) map[string]any {
 		return map[string]any{"claims": map[string]any{"iss": "agent-1", "sub": "agent-1", "aud": aud,
 			"iat": now, "exp": now + 120, "jti": fmt.Sprintf("a-%d-%s", now, aud[8:12])}}
 	}
-	code, as := w.call("POST", "/v1/identities/agent/keys/gh/sign/jws", libTok, assertion("https://as.example/token"))
+	code, as := w.call("POST", "/v1/identities/agent/keys/gh/sign/jws", libTok, assertion("https://as.example"))
 	if code != 200 {
 		t.Fatalf("client assertion: %d %v", code, as)
 	}
 	ghJWK := publicOf(t, keys, w, libTok, "gh")
 	pub, _ := ghJWK.PublicKey()
-	if h, c, err := jose.Verify(as["jws"].(string), pub); err != nil || c["aud"] != "https://as.example/token" || h["kid"] != ghJWK.Thumbprint() {
+	if h, c, err := jose.Verify(as["jws"].(string), pub); err != nil || c["aud"] != "https://as.example" || h["kid"] != ghJWK.Thumbprint() || h["typ"] != "client-authentication+jwt" {
 		t.Fatalf("assertion does not verify: %v %v %v", h, c, err)
 	}
-	if code, _ := w.call("POST", "/v1/identities/agent/keys/gh/sign/jws", libTok, assertion("https://evil.example/token")); code != 403 {
-		t.Fatalf("assertion for a foreign audience: %d", code)
+	if code, _ := w.call("POST", "/v1/identities/agent/keys/gh/sign/jws", libTok, assertion("https://as.example/token")); code != 403 {
+		t.Fatalf("assertion for a token endpoint: %d", code)
 	}
 	// The OAuth module: one call, the key's own settings, scope oauth.
 	oauthTok := w.grant("agent", "oauth-client", "oauth")
@@ -333,12 +333,16 @@ func endToEnd(t *testing.T, alg, store string) {
 	if code != 200 || oa["client_assertion_type"] != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
 		t.Fatalf("module assertion: %d %v", code, oa)
 	}
-	if _, c, err := jose.Verify(oa["assertion"].(string), pub); err != nil || c["iss"] != "agent-1" || c["aud"] != "https://as.example/token" {
+	if _, c, err := jose.Verify(oa["assertion"].(string), pub); err != nil || c["iss"] != "agent-1" || c["aud"] != "https://as.example" {
 		t.Fatalf("module assertion does not verify: %v %v", c, err)
 	}
 	if code, _ := w.call("POST", "/v1/identities/agent/oauth/client-assertion", oauthTok,
-		map[string]any{"key": "gh", "audience": "https://evil.example/token"}); code != 403 {
-		t.Fatalf("module assertion for a foreign audience: %d", code)
+		map[string]any{"key": "gh", "issuer": "https://evil.example"}); code != 403 {
+		t.Fatalf("module assertion for a foreign issuer: %d", code)
+	}
+	if code, out := w.call("POST", "/v1/identities/agent/oauth/client-assertion", oauthTok,
+		map[string]any{"key": "gh", "audience": "https://as.example"}); code != 400 {
+		t.Fatalf("the old audience field was not refused: %d %v", code, out)
 	}
 	if code, out := w.call("POST", "/v1/identities/agent/oauth/client-assertion", oauthTok, map[string]any{"key": "nope"}); code != 400 {
 		t.Fatalf("unknown key: %d %v", code, out)

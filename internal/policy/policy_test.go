@@ -43,8 +43,9 @@ func setup(t *testing.T) fixture {
 	f.id = &identity.Identity{Name: "agent",
 		AAuth: &identity.AAuth{Provider: "https://ap.example", Agent: "aauth:agent@ap.example", DurableKey: "durable",
 			Servers: []string{"https://notes.example/mcp"}},
-		OAuth: map[string]*identity.OAuthClient{"gh": {ClientID: "agent-1", Audiences: []string{"https://as.example/token"}}},
-		DPoP:  map[string]*identity.DPoP{"dp": {Origins: []string{"https://api.example"}}},
+		OAuth: map[string]*identity.OAuthClient{"gh": {ClientID: "agent-1", Issuers: []string{"https://as.example"}},
+			"legacy": {ClientID: "agent-1", Audiences: []string{"https://as.example/token"}}},
+		DPoP: map[string]*identity.DPoP{"dp": {Origins: []string{"https://api.example"}}},
 	}
 	return f
 }
@@ -142,7 +143,7 @@ func TestEphemeralKeyHTTP(t *testing.T) {
 }
 
 func assertion(mutate func(map[string]any)) map[string]any {
-	c := map[string]any{"iss": "agent-1", "sub": "agent-1", "aud": "https://as.example/token",
+	c := map[string]any{"iss": "agent-1", "sub": "agent-1", "aud": "https://as.example",
 		"iat": float64(now.Unix()), "exp": float64(now.Add(2 * time.Minute).Unix()), "jti": "0123456789abcdef"}
 	if mutate != nil {
 		mutate(c)
@@ -157,13 +158,27 @@ func TestClientAssertion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h["kid"] != f.oauthKey.Thumbprint() || h["typ"] != "JWT" {
+	if h["kid"] != f.oauthKey.Thumbprint() || h["typ"] != TypClientAuth {
 		t.Fatalf("header %v", h)
 	}
-	_, err = JWS(s, nil, assertion(func(c map[string]any) { c["aud"] = "https://evil.example/token" }))
-	refused(t, err, "is not allowed for client agent-1")
-	_, err = JWS(s, nil, assertion(func(c map[string]any) { c["aud"] = []any{"https://as.example/token", "https://evil.example"} }))
-	refused(t, err, "is not allowed")
+	if _, err := JWS(s, map[string]any{"typ": TypClientAuth}, assertion(nil)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = JWS(s, map[string]any{"typ": "JWT"}, assertion(nil))
+	refused(t, err, "typ is client-authentication+jwt")
+	// RFC 10070: the issuer, alone. Not another server's issuer, not the token endpoint, not an array.
+	_, err = JWS(s, nil, assertion(func(c map[string]any) { c["aud"] = "https://evil.example" }))
+	refused(t, err, "is not an issuer of client agent-1")
+	_, err = JWS(s, nil, assertion(func(c map[string]any) { c["aud"] = "https://as.example/token" }))
+	refused(t, err, "is not an issuer of client agent-1")
+	_, err = JWS(s, nil, assertion(func(c map[string]any) { c["aud"] = []any{"https://as.example"} }))
+	refused(t, err, "single issuer identifier")
+	_, err = JWS(s, nil, assertion(func(c map[string]any) { delete(c, "aud") }))
+	refused(t, err, "single issuer identifier")
+	// A key configured before RFC 10070 (audiences only) signs nothing.
+	_, err = JWS(f.signing(identity.PurposeOAuthClient, "legacy", f.oauthKey), nil,
+		assertion(func(c map[string]any) { c["aud"] = "https://as.example/token" }))
+	refused(t, err, "has no issuers")
 	_, err = JWS(s, nil, assertion(func(c map[string]any) { c["iss"] = "someone-else" }))
 	refused(t, err, "client_id")
 	_, err = JWS(s, nil, assertion(func(c map[string]any) { c["exp"] = float64(now.Add(time.Hour).Unix()) }))

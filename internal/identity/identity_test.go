@@ -96,3 +96,17 @@ func TestScopes(t *testing.T) {
 		t.Fatal("a client without scopes should have aauth only")
 	}
 }
+
+func TestValidateIssuer(t *testing.T) {
+	for _, ok := range []string{"https://as.example", "https://as.example/tenant/1", "http://localhost:3000", "http://127.0.0.1:8080/realms/x"} {
+		if err := ValidateIssuer(ok); err != nil {
+			t.Errorf("%s: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "as.example", "http://as.example", "https://as.example?x=1", "https://as.example?",
+		"https://as.example#f", "https://user@as.example", "ftp://as.example"} {
+		if err := ValidateIssuer(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}

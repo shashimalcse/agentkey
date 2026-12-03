@@ -68,7 +68,7 @@ The helper is found at `$AGENTKEY_SE`, next to the `agentkey` binary, or on `PAT
 | `aauth-durable` | JWS | A naming JWT (`typ: jkt-s256+jwt`) whose `cnf.jwk` is an `aauth-ephemeral` key the identity holds **inside agentkey**, `iss` is this key's `urn:jkt:sha-256:` URI, lifetime ≤ 10 min, a `jti` |
 | | HTTP message | `POST` to the identity's provider token endpoint, `Signature-Key: hwk` (enrollment) |
 | `aauth-ephemeral` | HTTP message | A request to one of the identity's servers with a token whose `cnf.jwk` is this key (`jwt`), or the provider refresh with a naming JWT for this key (`jkt-jwt`). Lives in memory only |
-| `oauth-client` | JWS | `iss = sub =` the configured `client_id`, every `aud` in the allowed list, `exp` within the maximum lifetime (default 5 min), a `jti` |
+| `oauth-client` | JWS | `typ` `client-authentication+jwt`, `iss = sub =` the configured `client_id`, `aud` one of the key's issuers as its sole value (RFC 10070), `exp` within the maximum lifetime (default 5 min), a `jti` |
 | `dpop` | JWS | `typ: dpop+jwt`, header `jwk` = this key, `htu` under an allowed origin with no query or fragment, `iat` now, a `jti` |
 | `raw` | Both | Anything. Only for keys created as `raw`; the CLI warns |
 
@@ -83,15 +83,15 @@ assertions for another server, or sign proofs for another origin.
 | `agentkey start` / `stop` | Run it in the background (log in `<data>/agentkeyd.log`) / stop it |
 | `agentkey status [ID] [--json]` | The daemon; each identity's agent, provider, token expiry, servers, keys, clients |
 | `agentkey identity create\|list\|show ID` | Manage identities |
-| `agentkey key create ID NAME --purpose P [--store S] [--user-presence] [...]` | A key for `oauth-client` (`--client-id`, `--audience`…, `--max-lifetime`), `dpop` (`--origin`…) or `raw` |
+| `agentkey key create ID NAME --purpose P [--store S] [--user-presence] [...]` | A key for `oauth-client` (`--client-id`, `--issuer`…, `--max-lifetime`), `dpop` (`--origin`…) or `raw` |
 | `agentkey key list ID` / `key delete ID NAME` | List or delete keys |
 | `agentkey aauth enroll ID --provider URL --code CODE [--name NAME] [--store S] [--alg A]` | Create the durable key and enroll it. The key is deleted if the provider refuses |
 | `agentkey aauth rekey ID --code CODE [--store S]` | Enroll a new durable key under the same agent name, switch to it and delete the old one. Clients and servers stay. Remove the old key's enrollment at the provider |
 | `agentkey aauth import ID DIR` | Take over an existing enrolled identity (a folder with `durable.key`, PKCS#8 PEM, and `enrollment.json` with `agent_provider` and `agent`) without re-enrolling |
 | `agentkey aauth servers ID [list\|add\|remove\|set] [URL...]` | What the identity's ephemeral keys may sign requests for |
-| `agentkey oauth assertion ID [--key K] [--audience A] [--json]` | Print a signed client assertion (the key and audience may be left out when there is only one) |
+| `agentkey oauth assertion ID [--key K] [--issuer I] [--json]` | Print a signed client assertion (the key and issuer may be left out when there is only one) |
 | `agentkey oauth jwks ID [--key K]` | Print the public JWK Set of the identity's `oauth-client` keys, to register with the authorization server |
-| `agentkey oauth set ID KEY [--client-id ID] [--audience A]... [--max-lifetime D]` | Change a key's OAuth settings, for example the `client_id` the server assigned |
+| `agentkey oauth set ID KEY [--client-id ID] [--issuer I]... [--max-lifetime D]` | Change a key's OAuth settings, for example the `client_id` the server assigned |
 | `agentkey grant ID --client NAME [--scope S]... [--out FILE]` | Issue a client token with scopes `keys`, `aauth`, `oauth`, `dpop` (default `aauth`) |
 | `agentkey revoke ID --client NAME` | Remove a client; effective immediately |
 | `agentkey retire ID [--yes]` | Delete the identity and its keys. AAuth has no revocation endpoint: remove the enrollment at the provider too |
@@ -111,7 +111,7 @@ HTTP with JSON over the unix socket `<data>/agentkeyd.sock` (0600). Every call s
 | `POST /v1/identities/{id}/keys` | `keys` | `{purpose: "aauth-ephemeral"}` → a new in-memory key |
 | `POST /v1/identities/{id}/keys/{key}/sign/jws` | `keys` | `{header, claims}` → `{jws}`; agentkey sets `alg`, and `jwk` or `kid` as the purpose requires |
 | `POST /v1/identities/{id}/keys/{key}/sign/http-message` | `keys` | `{method, url, headers, body, signature_key: {scheme, jwt}, components}` → `{headers}` |
-| `POST /v1/identities/{id}/oauth/client-assertion` | `oauth` | `{key?, audience?}` → `{assertion, client_assertion_type, expires_at, key, client_id, audience}` |
+| `POST /v1/identities/{id}/oauth/client-assertion` | `oauth` | `{key?, issuer?}` → `{assertion, client_assertion_type, expires_at, key, client_id, issuer}` |
 | `GET /v1/identities/{id}/oauth/jwks` | any | the `oauth-client` keys' public JWK Set (`?key=` for one) |
 | `POST /v1/identities/{id}/aauth/sign-request` | `aauth` | `{method, url, headers, body}` → `{headers}`: the module refreshes the agent token as needed |
 | `POST /v1/identities/{id}/aauth/challenge` | `aauth` | `{method, url, status, headers}` → `{action: retry\|fail, reason}` |
@@ -148,17 +148,28 @@ in-memory key, a naming JWT, signed requests), under the same policies.
 ## OAuth module (`private_key_jwt`)
 
 1. Create a key for the client: `agentkey key create my-agent gh --purpose oauth-client
-   --client-id CLIENT_ID --audience https://as.example/token` (ES256 by default, in the Secure
-   Enclave when available).
+   --client-id CLIENT_ID --issuer https://as.example` (ES256 by default, in the Secure Enclave
+   when available). `--issuer` is the authorization server's issuer identifier (RFC 8414), not its
+   token endpoint; repeat it for each server the key is registered with.
 2. Register its public keys with the authorization server: `agentkey oauth jwks my-agent`. Each key
    carries `kid` = its RFC 7638 thumbprint, which assertions also carry.
-3. Before each token request, ask for an assertion (`oauth/client-assertion`, or
-   `agentkey oauth assertion my-agent`) and send it as `client_assertion` with
-   `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`.
+3. Before each token request, ask for an assertion (`oauth/client-assertion` with the server's
+   `issuer`, or `agentkey oauth assertion my-agent --issuer https://as.example`) and send it as
+   `client_assertion` with `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`.
 
-Each assertion has `iss = sub = client_id`, an allowed `aud`, `iat`, a fresh `jti`, and `exp` 60
-seconds out (or the key's `max_lifetime`, if shorter). The `oauth-client` policy refuses anything
-else, so a client with the `oauth` scope can't get assertions for another server or a longer life.
+Each assertion follows RFC 10070: `typ` `client-authentication+jwt`, `iss = sub = client_id`,
+`aud` the issuer as its only value, `iat`, a fresh `jti`, and `exp` 60 seconds out (or the key's
+`max_lifetime`, if shorter). The `oauth-client` policy refuses anything else, so a client with the
+`oauth` scope can't get assertions for another server, for a token endpoint, or with a longer life.
+
+**Name the issuer of the server you are sending to.** When one key is registered with several
+servers, a caller that takes the audience from a server's metadata (its token endpoint, say) can be
+led to ask for another server's audience, and that server would accept the assertion (audience
+injection). The issuer, validated as RFC 8414 §3.3 requires, is the one value that can't be
+injected. See [formal/](formal/README.md) for the model and proofs.
+
+Servers that still require the token endpoint URL as `aud` aren't supported. Keys configured
+before 0.5.0 (`audiences`) sign nothing until they get issuers: `agentkey oauth set ID KEY --issuer URL`.
 
 ## Implementation
 
@@ -178,7 +189,7 @@ make test-se     # also this Mac's real Secure Enclave (creates, uses and delete
   RFC 9421 signatures are verified by [yaronf/httpsign](https://github.com/yaronf/httpsign); one
   signature base is checked byte for byte.
 * **OAuth module:** assertions verified by [golang-jwt](https://github.com/golang-jwt/jwt) as RFC 7523
-  requires; key and audience selection; lifetimes; JWKS.
+  requires; key and issuer selection; issuer-only `aud`; lifetimes; JWKS.
 * **Policies:** refusal tests for every purpose (a naming JWT for a foreign key, a foreign `aud`, a
   foreign `htu`, lifetimes, extra claims, wrong schemes and URLs).
 * **Secure Enclave store:** the helper protocol against a fake helper (the test binary re-run as
@@ -189,6 +200,10 @@ make test-se     # also this Mac's real Secure Enclave (creates, uses and delete
   both. It also covers scopes, client assertions (through the core and the OAuth module), DPoP proofs,
 revocation and `retire`. A `rekey` test
 moves an enrolled identity to a new key and signs again with the same client token.
+
+* **Formal models:** [Tamarin](https://tamarin-prover.com) models of what agentkey promises, in
+  [formal/](formal/README.md) (`formal/run.sh`). So far `private_key_jwt`, including the audience
+  injection attack and the issuer-only fix.
 
 These test-only imports aren't compiled into the binary.
 

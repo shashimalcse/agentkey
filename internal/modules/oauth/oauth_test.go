@@ -14,7 +14,7 @@ import (
 	"github.com/shashimalcse/agentkey/internal/policy"
 )
 
-const tokenURL = "https://as.example/token"
+const issuer = "https://as.example"
 
 func setup(t *testing.T, keys map[string]*identity.OAuthClient) *Module {
 	root := t.TempDir()
@@ -53,19 +53,19 @@ func publicKey(t *testing.T, m *Module, key string) any {
 }
 
 func TestAssertionVerifiesAsRFC7523(t *testing.T) {
-	m := setup(t, map[string]*identity.OAuthClient{"gh": {ClientID: "agent-1", Audiences: []string{tokenURL}}})
+	m := setup(t, map[string]*identity.OAuthClient{"gh": {ClientID: "agent-1", Issuers: []string{issuer}}})
 	a, err := m.ClientAssertion("agent", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.Key != "gh" || a.Audience != tokenURL || a.ClientID != "agent-1" ||
+	if a.Key != "gh" || a.Issuer != issuer || a.ClientID != "agent-1" ||
 		a.AssertionType != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
 		t.Fatalf("assertion %+v", a)
 	}
 	var claims jwt.RegisteredClaims
 	tok, err := jwt.ParseWithClaims(a.Assertion, &claims, func(tok *jwt.Token) (any, error) {
 		return publicKey(t, m, "gh"), nil
-	}, jwt.WithValidMethods([]string{"ES256"}), jwt.WithAudience(tokenURL), jwt.WithIssuer("agent-1"),
+	}, jwt.WithValidMethods([]string{"ES256"}), jwt.WithAudience(issuer), jwt.WithIssuer("agent-1"),
 		jwt.WithSubject("agent-1"), jwt.WithExpirationRequired(), jwt.WithIssuedAt())
 	if err != nil || !tok.Valid {
 		t.Fatalf("golang-jwt rejects the assertion: %v", err)
@@ -75,17 +75,17 @@ func TestAssertionVerifiesAsRFC7523(t *testing.T) {
 	}
 	jwks, _ := m.JWKS("agent", "")
 	kid := jwks["keys"].([]any)[0].(map[string]any)["kid"]
-	if tok.Header["kid"] != kid || tok.Header["typ"] != "JWT" {
+	if tok.Header["kid"] != kid || tok.Header["typ"] != "client-authentication+jwt" {
 		t.Fatalf("header %v, JWKS kid %v", tok.Header, kid)
 	}
-	again, _ := m.ClientAssertion("agent", "gh", tokenURL)
+	again, _ := m.ClientAssertion("agent", "gh", issuer)
 	if again.Assertion == a.Assertion {
 		t.Fatal("two assertions are identical (jti not fresh)")
 	}
 }
 
 func TestShorterMaxLifetimeWins(t *testing.T) {
-	m := setup(t, map[string]*identity.OAuthClient{"gh": {ClientID: "c", Audiences: []string{tokenURL},
+	m := setup(t, map[string]*identity.OAuthClient{"gh": {ClientID: "c", Issuers: []string{issuer},
 		MaxLifetime: identity.Duration{Duration: 20 * time.Second}}})
 	now := time.Unix(1_800_000_000, 0)
 	m.Now, m.Core.Now = func() time.Time { return now }, func() time.Time { return now }
@@ -95,10 +95,10 @@ func TestShorterMaxLifetimeWins(t *testing.T) {
 	}
 }
 
-func TestChoosingKeysAndAudiences(t *testing.T) {
+func TestChoosingKeysAndIssuers(t *testing.T) {
 	m := setup(t, map[string]*identity.OAuthClient{
-		"one": {ClientID: "c1", Audiences: []string{tokenURL, "https://as.example"}},
-		"two": {ClientID: "c2", Audiences: []string{tokenURL}},
+		"one":  {ClientID: "c1", Issuers: []string{issuer, "https://as2.example"}},
+		"two":  {ClientID: "c2", Issuers: []string{issuer}},
 		"bare": nil,
 	})
 	input := func(err error, want string) {
@@ -111,16 +111,16 @@ func TestChoosingKeysAndAudiences(t *testing.T) {
 	_, err := m.ClientAssertion("agent", "", "")
 	input(err, "several oauth-client keys")
 	_, err = m.ClientAssertion("agent", "one", "")
-	input(err, "allows 2 audiences")
+	input(err, "registered with 2 issuers")
 	_, err = m.ClientAssertion("agent", "bare", "")
 	input(err, "no OAuth client_id")
 	_, err = m.ClientAssertion("agent", "nope", "")
 	input(err, `no oauth-client key "nope"`)
-	if _, err := m.ClientAssertion("agent", "one", "https://as.example"); err != nil {
+	if _, err := m.ClientAssertion("agent", "one", "https://as2.example"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.ClientAssertion("agent", "two", "https://evil.example/token"); !policy.IsRefused(err) {
-		t.Fatalf("a foreign audience was not refused by policy: %v", err)
+	if _, err := m.ClientAssertion("agent", "two", "https://as.example/token"); !policy.IsRefused(err) {
+		t.Fatalf("a token endpoint as aud was not refused by policy: %v", err)
 	}
 	jwks, _ := m.JWKS("agent", "")
 	if n := len(jwks["keys"].([]any)); n != 3 {

@@ -14,7 +14,7 @@
 //	POST /v1/identities/{id}/keys/{key}/sign/http-message    {method, url, headers, body, signature_key, components} -> {headers}
 //
 //	OAuth module (scope "oauth")
-//	POST /v1/identities/{id}/oauth/client-assertion          {key?, audience?} -> {assertion, expires_at, ...}
+//	POST /v1/identities/{id}/oauth/client-assertion          {key?, issuer?} -> {assertion, expires_at, ...}
 //	GET  /v1/identities/{id}/oauth/jwks                      any scope   the oauth-client keys' public JWK Set
 //
 //	AAuth module (scope "aauth")
@@ -48,7 +48,7 @@ import (
 )
 
 // Version of the API and daemon.
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 const maxBody = 8 << 20
 
@@ -223,20 +223,25 @@ func (s *Server) oauthAssertion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Key      string `json:"key"`
-		Audience string `json:"audience"`
+		Key    string `json:"key"`
+		Issuer string `json:"issuer"`
+		Old    string `json:"audience"` // before 0.5.0; refused so it isn't silently ignored
 	}
 	if !decode(w, r, &in) {
 		return
 	}
-	a, err := s.OAuth.ClientAssertion(c.id.Name, in.Key, in.Audience)
+	if in.Old != "" {
+		writeError(w, http.StatusBadRequest, `"audience" is gone: send "issuer", the authorization server's issuer identifier (RFC 10070)`)
+		return
+	}
+	a, err := s.OAuth.ClientAssertion(c.id.Name, in.Key, in.Issuer)
 	if err != nil {
-		c.audit("oauth.client-assertion", fmt.Sprintf("REFUSED key=%s aud=%s: %v", in.Key, in.Audience, err))
+		c.audit("oauth.client-assertion", fmt.Sprintf("REFUSED key=%s aud=%s: %v", in.Key, in.Issuer, err))
 	}
 	if s.fail(w, err) {
 		return
 	}
-	c.audit("oauth.client-assertion", fmt.Sprintf("key=%s client_id=%s aud=%s", a.Key, a.ClientID, a.Audience))
+	c.audit("oauth.client-assertion", fmt.Sprintf("key=%s client_id=%s aud=%s", a.Key, a.ClientID, a.Issuer))
 	writeJSON(w, http.StatusOK, a)
 }
 
