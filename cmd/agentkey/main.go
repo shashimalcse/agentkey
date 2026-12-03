@@ -1,12 +1,14 @@
-// agentkey: an agent's keys, held by a per-user service that performs typed signing operations
-// for AAuth (and, later, OAuth private_key_jwt and DPoP). agentkeyd is `agentkey serve`.
+// agentkey: an agent's keys, held by a per-user service that signs JWS and HTTP messages under a
+// policy per key, with protocol modules (AAuth today) on top. agentkeyd is `agentkey serve`.
 //
 //	agentkey serve | start | stop | status [ID]
 //	agentkey identity create|list|show ID
+//	agentkey key create ID NAME --purpose oauth-client|dpop|raw [--alg ES256|Ed25519] [policy flags]
+//	agentkey key list ID | key delete ID NAME
 //	agentkey aauth enroll ID --provider URL --code CODE [--name NAME] [--alg Ed25519|ES256]
 //	agentkey aauth import ID DIR            (a durable.key + enrollment.json folder)
 //	agentkey aauth servers ID [list|add|remove|set] [URL...]
-//	agentkey grant ID --client NAME [--out FILE]
+//	agentkey grant ID --client NAME [--scope S]... [--out FILE]
 //	agentkey revoke ID --client NAME
 //	agentkey retire ID [--yes]
 package main
@@ -24,6 +26,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -34,10 +37,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/aauth-dev/aauth-go/agentprovider"
-	"github.com/shashimalcse/agentkey/internal/aauthop"
+	"github.com/shashimalcse/agentkey/internal/core"
 	"github.com/shashimalcse/agentkey/internal/identity"
+	"github.com/shashimalcse/agentkey/internal/jose"
 	"github.com/shashimalcse/agentkey/internal/keystore"
+	"github.com/shashimalcse/agentkey/internal/modules/aauth"
 	"github.com/shashimalcse/agentkey/internal/paths"
 	"github.com/shashimalcse/agentkey/internal/server"
 )
@@ -61,7 +65,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return usageError("usage: agentkey serve|start|stop|status|identity|aauth|grant|revoke|retire|version")
+		return usageError("usage: agentkey serve|start|stop|status|identity|key|aauth|grant|revoke|retire|version")
 	}
 	data, err := paths.DataDir()
 	if err != nil {
@@ -79,6 +83,8 @@ func run(args []string, out io.Writer) error {
 		return c.status(args[1:])
 	case "identity":
 		return c.identity(args[1:])
+	case "key":
+		return c.key(args[1:])
 	case "aauth":
 		return c.aauth(args[1:])
 	case "grant":
@@ -148,7 +154,8 @@ func (c *cli) serve() error {
 	if err := identity.WritePrivate(paths.PIDFile(c.data), []byte(strconv.Itoa(os.Getpid()))); err != nil {
 		return err
 	}
-	srv := &server.Server{Identities: c.ids, AdminToken: admin, Logger: logger}
+	cr := core.New(c.ids)
+	srv := &server.Server{Core: cr, AAuth: aauth.New(cr), AdminToken: admin, Logger: logger}
 	hs := &http.Server{Handler: srv.Handler(), ConnContext: server.ConnContext, ReadHeaderTimeout: 10 * time.Second}
 	done := make(chan os.Signal, 1)
 	signal.Notify(done, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
@@ -304,8 +311,8 @@ func (c *cli) describe(id *identity.Identity, running bool) map[string]any {
 	keys := map[string]any{}
 	for name, k := range id.Keys {
 		entry := map[string]any{"purpose": k.Purpose, "alg": k.Alg, "store": k.Store, "hardware": k.Hardware}
-		if j, err := keystore.JWK(k.PublicJWK); err == nil {
-			entry["thumbprint_urn"] = agentprovider.JKTURN(j)
+		if j, err := jose.JWKFrom(k.PublicJWK); err == nil {
+			entry["thumbprint_urn"] = j.JKTURN()
 		}
 		keys[name] = entry
 	}
@@ -503,21 +510,31 @@ func (c *cli) enroll(args []string) error {
 	if agentName == "" {
 		agentName = id.Name
 	}
+	// The core signs the enrollment request only for the identity's own provider, so record the
+	// provider and the key first; undo both if the provider refuses.
+	c.setDurable(id, key)
+	id.AAuth = &identity.AAuth{Provider: *provider, DurableKey: durableKeyName}
+	if err := id.Save(); err != nil {
+		_ = keystore.Delete(key.URI)
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	agent, err := aauthop.Enroll(ctx, *provider, key.Signer, map[string]string{"enroll_code": *code, "name": agentName})
+	agent, err := aauth.New(core.New(c.ids)).Enroll(ctx, id.Name, map[string]string{"enroll_code": *code, "name": agentName})
 	if err != nil {
 		_ = keystore.Delete(key.URI) // the provider never accepted this key: don't keep it
+		delete(id.Keys, durableKeyName)
+		id.AAuth = nil
+		_ = id.Save()
 		return fmt.Errorf("enrollment refused: %w", err)
 	}
-	c.setDurable(id, key)
-	id.AAuth = &identity.AAuth{Provider: *provider, Agent: agent, DurableKey: durableKeyName}
+	id.AAuth.Agent = agent
 	if err := id.Save(); err != nil {
 		return err
 	}
-	j, _ := keystore.JWK(key.PublicJWK)
+	j, _ := jose.JWKFrom(key.PublicJWK)
 	c.say("Enrolled identity %s as %s with %s", id.Name, agent, *provider)
-	c.say("Durable key %s (%s, %s)", agentprovider.JKTURN(j), key.Alg, key.Store)
+	c.say("Durable key %s (%s, %s)", j.JKTURN(), key.Alg, key.Store)
 	c.say("Next: agentkey aauth servers %s add URL; agentkey grant %s --client NAME", id.Name, id.Name)
 	return nil
 }
@@ -625,7 +642,7 @@ func (c *cli) servers(args []string) error {
 	default:
 		return usageError("usage: agentkey aauth servers ID [list|add|remove|set] [URL...]")
 	}
-	if err := aauthop.ValidateServers(cur); err != nil {
+	if err := validateServers(cur); err != nil {
 		return err
 	}
 	if slices.Equal(cur, id.AAuth.Servers) {
@@ -641,9 +658,27 @@ func (c *cli) servers(args []string) error {
 
 // --- clients --------------------------------------------------------------------------------------
 
+// multi is a repeatable string flag.
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, ",") }
+func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
+
+func validateServers(servers []string) error {
+	for _, s := range servers {
+		u, err := url.Parse(s)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("server %q: need an https URL", s)
+		}
+	}
+	return nil
+}
+
 func (c *cli) grant(args []string) error {
 	fs := flag.NewFlagSet("grant", flag.ContinueOnError)
 	client := fs.String("client", "", "client name, e.g. my-agent")
+	var scopes multi
+	fs.Var(&scopes, "scope", "keys, aauth, oauth or dpop (repeatable; default aauth)")
 	outFile := fs.String("out", "", "write the token to this file (0600) instead of printing it")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -659,7 +694,7 @@ func (c *cli) grant(args []string) error {
 	if err != nil {
 		return err
 	}
-	token, err := id.Grant(*client)
+	token, err := id.Grant(*client, scopes)
 	if err != nil {
 		return err
 	}
@@ -673,7 +708,10 @@ func (c *cli) grant(args []string) error {
 	if err := identity.WritePrivate(*outFile, []byte(token)); err != nil {
 		return err
 	}
-	c.say("Granted client %s on identity %s; token in %s", *client, id.Name, *outFile)
+	if len(scopes) == 0 {
+		scopes = multi{identity.ScopeAAuth}
+	}
+	c.say("Granted client %s on identity %s (scopes: %s); token in %s", *client, id.Name, scopes.String(), *outFile)
 	return nil
 }
 
@@ -737,5 +775,151 @@ func (c *cli) retire(args []string) error {
 		c.say("The provider (%s) still lists %s: AAuth bootstrap defines no revocation endpoint,", a.Provider, a.Agent)
 		c.say("so remove it there too. Tokens already issued stay valid until they expire.")
 	}
+	return nil
+}
+
+// --- keys -----------------------------------------------------------------------------------------
+
+func (c *cli) key(args []string) error {
+	usage := usageError("usage: agentkey key create|list|delete ...")
+	if len(args) == 0 {
+		return usage
+	}
+	switch args[0] {
+	case "create":
+		return c.keyCreate(args[1:])
+	case "list":
+		pos, err := parse(flag.NewFlagSet("list", flag.ContinueOnError), args[1:])
+		if err != nil {
+			return err
+		}
+		if err := want(pos, 1, "key list ID"); err != nil {
+			return err
+		}
+		id, err := identity.Load(c.ids, pos[0])
+		if err != nil {
+			return err
+		}
+		names := make([]string, 0, len(id.Keys))
+		for n := range id.Keys {
+			names = append(names, n)
+		}
+		slices.Sort(names)
+		for _, n := range names {
+			k := id.Keys[n]
+			j, _ := jose.JWKFrom(k.PublicJWK)
+			c.say("%-16s %-16s %-8s %-15s %s", n, k.Purpose, k.Alg, k.Store, j.JKTURN())
+		}
+		return nil
+	case "delete":
+		pos, err := parse(flag.NewFlagSet("delete", flag.ContinueOnError), args[1:])
+		if err != nil {
+			return err
+		}
+		if err := want(pos, 2, "key delete ID NAME"); err != nil {
+			return err
+		}
+		id, err := identity.Load(c.ids, pos[0])
+		if err != nil {
+			return err
+		}
+		k := id.Keys[pos[1]]
+		if k == nil {
+			return fmt.Errorf("identity %s has no key %q", id.Name, pos[1])
+		}
+		if id.AAuth != nil && id.AAuth.DurableKey == pos[1] {
+			return fmt.Errorf("%s is the identity's AAuth durable key: use agentkey retire", pos[1])
+		}
+		if err := keystore.Delete(k.URI); err != nil {
+			return err
+		}
+		delete(id.Keys, pos[1])
+		delete(id.OAuth, pos[1])
+		delete(id.DPoP, pos[1])
+		if err := id.Save(); err != nil {
+			return err
+		}
+		c.say("Deleted key %s of identity %s", pos[1], id.Name)
+		return nil
+	}
+	return usage
+}
+
+func (c *cli) keyCreate(args []string) error {
+	fs := flag.NewFlagSet("key create", flag.ContinueOnError)
+	purpose := fs.String("purpose", "", "oauth-client, dpop or raw")
+	alg := fs.String("alg", keystore.AlgES256, "ES256 or Ed25519")
+	clientID := fs.String("client-id", "", "oauth-client: the client_id")
+	maxLifetime := fs.Duration("max-lifetime", 5*time.Minute, "oauth-client: longest assertion lifetime")
+	var audiences, origins multi
+	fs.Var(&audiences, "audience", "oauth-client: an allowed aud (repeatable)")
+	fs.Var(&origins, "origin", "dpop: an allowed htu origin, scheme://host[:port] (repeatable)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := want(pos, 2, "key create ID NAME --purpose oauth-client|dpop|raw [...]"); err != nil {
+		return err
+	}
+	if err := identity.ValidateName(pos[1]); err != nil {
+		return err
+	}
+	switch *purpose {
+	case identity.PurposeOAuthClient:
+		if *clientID == "" || len(audiences) == 0 {
+			return usageError("an oauth-client key needs --client-id and at least one --audience")
+		}
+	case identity.PurposeDPoP:
+		if len(origins) == 0 {
+			return usageError("a dpop key needs at least one --origin")
+		}
+		for _, o := range origins {
+			if u, err := url.Parse(o); err != nil || u.Host == "" || (u.Path != "" && u.Path != "/") {
+				return fmt.Errorf("origin %q: use scheme://host[:port]", o)
+			}
+		}
+	case identity.PurposeRaw:
+	case identity.PurposeAAuthDurable:
+		return usageError("aauth-durable keys are created by agentkey aauth enroll")
+	default:
+		return usageError("--purpose must be oauth-client, dpop or raw")
+	}
+	id, err := c.loadOrCreate(pos[0])
+	if err != nil {
+		return err
+	}
+	if id.Keys[pos[1]] != nil {
+		return fmt.Errorf("identity %s already has a key %q", id.Name, pos[1])
+	}
+	key, err := keystore.CreateFile(id.Dir(), pos[1], *alg)
+	if err != nil {
+		return err
+	}
+	id.Keys[pos[1]] = &identity.Key{Purpose: *purpose, URI: key.URI, Alg: key.Alg, Store: key.Store,
+		Hardware: key.Hardware, PublicJWK: key.PublicJWK, Created: time.Now().UTC().Truncate(time.Second)}
+	switch *purpose {
+	case identity.PurposeOAuthClient:
+		if id.OAuth == nil {
+			id.OAuth = map[string]*identity.OAuthClient{}
+		}
+		id.OAuth[pos[1]] = &identity.OAuthClient{ClientID: *clientID, Audiences: audiences,
+			MaxLifetime: identity.Duration{Duration: *maxLifetime}}
+	case identity.PurposeDPoP:
+		if id.DPoP == nil {
+			id.DPoP = map[string]*identity.DPoP{}
+		}
+		id.DPoP[pos[1]] = &identity.DPoP{Origins: origins}
+	}
+	if err := id.Save(); err != nil {
+		_ = keystore.Delete(key.URI)
+		return err
+	}
+	j, _ := jose.JWKFrom(key.PublicJWK)
+	c.say("Created %s key %s for identity %s (%s, %s)", *purpose, pos[1], id.Name, key.Alg, key.Store)
+	if *purpose == identity.PurposeRaw {
+		c.say("Warning: a raw key signs anything a client with scope keys asks for.")
+	}
+	pub, _ := json.Marshal(j)
+	c.say("Public key: %s", pub)
 	return nil
 }

@@ -26,10 +26,15 @@ import (
 
 // Key purposes. A key is created for one purpose and used for it only.
 const (
-	PurposeAAuthDurable = "aauth-durable"
-	PurposeOAuthClient  = "oauth-client" // step 3
-	PurposeDPoP         = "dpop"         // step 4
+	PurposeAAuthDurable   = "aauth-durable"   // enrolls; names ephemeral keys (naming JWTs)
+	PurposeAAuthEphemeral = "aauth-ephemeral" // signs AAuth requests; memory store
+	PurposeOAuthClient    = "oauth-client"    // OAuth private_key_jwt client assertions
+	PurposeDPoP           = "dpop"            // DPoP proofs
+	PurposeRaw            = "raw"             // anything; only for keys created as raw
 )
+
+// Purposes a persistent key can be created with.
+var Purposes = []string{PurposeAAuthDurable, PurposeOAuthClient, PurposeDPoP, PurposeRaw}
 
 var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
@@ -49,17 +54,66 @@ type Key struct {
 
 // AAuth is the identity's AAuth settings.
 type AAuth struct {
-	Provider   string   `toml:"provider"`
-	Agent      string   `toml:"agent"`       // aauth:local@domain, written at enrollment
-	DurableKey string   `toml:"durable_key"` // a key name in Keys
-	Servers    []string `toml:"servers"`     // what aauth.sign_request may sign for
+	Provider    string   `toml:"provider"`
+	Agent       string   `toml:"agent"`       // aauth:local@domain, written at enrollment
+	DurableKey  string   `toml:"durable_key"` // a key name in Keys
+	Servers     []string `toml:"servers"`     // what aauth-ephemeral keys may sign requests for
+	TokenPath   string   `toml:"token_path,omitempty"`
+	RefreshPath string   `toml:"refresh_path,omitempty"`
 }
+
+// Default provider endpoint paths (bootstrap -02 leaves them to the provider; these are
+// aauth-go's).
+const (
+	DefaultTokenPath   = "/ap/token"
+	DefaultRefreshPath = "/ap/refresh"
+)
+
+// TokenURL is the provider's enrollment (hwk issuance) endpoint.
+func (a *AAuth) TokenURL() string { return a.endpoint(a.TokenPath, DefaultTokenPath) }
+
+// RefreshURL is the provider's two-key refresh endpoint.
+func (a *AAuth) RefreshURL() string { return a.endpoint(a.RefreshPath, DefaultRefreshPath) }
+
+func (a *AAuth) endpoint(p, def string) string {
+	if p == "" {
+		p = def
+	}
+	return strings.TrimSuffix(a.Provider, "/") + p
+}
+
+// OAuthClient parameterizes an oauth-client key's policy.
+type OAuthClient struct {
+	ClientID    string   `toml:"client_id"`
+	Audiences   []string `toml:"audiences"`
+	MaxLifetime Duration `toml:"max_lifetime,omitempty"` // default 5m
+}
+
+// DPoP parameterizes a dpop key's policy.
+type DPoP struct {
+	Origins []string `toml:"origins"` // htu must be under one of these (scheme://host[:port])
+}
+
+// Duration is a time.Duration written as "5m" in TOML.
+type Duration struct{ time.Duration }
+
+// UnmarshalText reads "5m".
+func (d *Duration) UnmarshalText(b []byte) error {
+	v, err := time.ParseDuration(string(b))
+	d.Duration = v
+	return err
+}
+
+// MarshalText writes "5m0s".
+func (d Duration) MarshalText() ([]byte, error) { return []byte(d.Duration.String()), nil }
 
 // Identity is one identity.toml.
 type Identity struct {
-	Name  string          `toml:"name"`
-	Keys  map[string]*Key `toml:"keys"`
-	AAuth *AAuth          `toml:"aauth,omitempty"`
+	Name  string                  `toml:"name"`
+	Keys  map[string]*Key         `toml:"keys"`
+	AAuth *AAuth                  `toml:"aauth,omitempty"`
+	OAuth map[string]*OAuthClient `toml:"oauth,omitempty"` // by key name
+	DPoP  map[string]*DPoP        `toml:"dpop,omitempty"`  // by key name
 
 	dir string
 }
@@ -173,7 +227,32 @@ func WritePrivate(path string, data []byte) error {
 // Client is a program allowed to call this identity. Only the token's SHA-256 is stored.
 type Client struct {
 	TokenSHA256 string    `json:"token_sha256"`
+	Scopes      []string  `json:"scopes,omitempty"` // empty: ["aauth"] (clients granted before scopes)
 	Created     time.Time `json:"created"`
+}
+
+// Scopes a client can be granted.
+const (
+	ScopeKeys  = "keys"  // the core: list keys, create memory keys, sign/jws, sign/http-message
+	ScopeAAuth = "aauth" // the AAuth module
+	ScopeOAuth = "oauth" // the OAuth module
+	ScopeDPoP  = "dpop"  // the DPoP module
+)
+
+// AllScopes is every scope.
+var AllScopes = []string{ScopeKeys, ScopeAAuth, ScopeOAuth, ScopeDPoP}
+
+// Has reports whether the client was granted scope.
+func (c Client) Has(scope string) bool {
+	if len(c.Scopes) == 0 {
+		return scope == ScopeAAuth
+	}
+	for _, s := range c.Scopes {
+		if s == scope {
+			return true
+		}
+	}
+	return false
 }
 
 // Clients reads clients.json (empty when absent).
@@ -200,10 +279,23 @@ func (id *Identity) saveClients(c map[string]Client) error {
 	return WritePrivate(filepath.Join(id.dir, "clients.json"), data)
 }
 
-// Grant creates (or replaces) client name's token and returns it. Only its hash is kept.
-func (id *Identity) Grant(name string) (string, error) {
+// Grant creates (or replaces) client name's token with scopes and returns it. Only its hash is
+// kept.
+func (id *Identity) Grant(name string, scopes []string) (string, error) {
 	if err := ValidateName(name); err != nil {
 		return "", err
+	}
+	if len(scopes) == 0 {
+		scopes = []string{ScopeAAuth}
+	}
+	for _, s := range scopes {
+		known := false
+		for _, a := range AllScopes {
+			known = known || a == s
+		}
+		if !known {
+			return "", fmt.Errorf("unknown scope %q (scopes: %s)", s, strings.Join(AllScopes, ", "))
+		}
 	}
 	clients, err := id.Clients()
 	if err != nil {
@@ -214,7 +306,7 @@ func (id *Identity) Grant(name string) (string, error) {
 		return "", err
 	}
 	token := "akt_" + hex.EncodeToString(raw)
-	clients[name] = Client{TokenSHA256: hashToken(token), Created: time.Now().UTC().Truncate(time.Second)}
+	clients[name] = Client{TokenSHA256: hashToken(token), Scopes: scopes, Created: time.Now().UTC().Truncate(time.Second)}
 	return token, id.saveClients(clients)
 }
 

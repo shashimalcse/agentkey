@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/aauth-dev/aauth-go v0.3.1-0.20261026233316-ae3796e3d778
+	github.com/yaronf/httpsign v0.5.2
 	go.step.sm/crypto v0.92.1
 	golang.org/x/sys v0.50.0
 )
@@ -29,7 +30,6 @@ require (
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
 	github.com/valyala/fastjson v1.6.10 // indirect
-	github.com/yaronf/httpsign v0.5.2 // indirect
 	golang.org/x/crypto v0.58.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
 )

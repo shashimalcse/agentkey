@@ -1,16 +1,24 @@
 // Package server is agentkeyd's local API: HTTP with JSON over a unix socket (0600).
 //
-//	GET  /v1/health                                   no auth   {version}
-//	GET  /v1/identities/{id}                          client or admin token
-//	POST /v1/identities/{id}/aauth/sign-request       client token   {method, url, headers, body} -> {headers}
-//	POST /v1/identities/{id}/aauth/challenge          client token   {method, url, status, headers} -> {action, reason}
+// Every call sends "Authorization: AgentKey <token>". A client token is valid for one identity
+// and carries scopes; the admin token (written by the daemon for the local CLI) only reads
+// identity details.
 //
-// Callers send "Authorization: AgentKey <token>". A client token is valid for one identity; the
-// admin token (written by the daemon for the local CLI) only reads identity details. There is no
-// endpoint that signs caller-chosen bytes or returns a private key.
+//	GET  /v1/health                                          no token   {version}
+//	GET  /v1/identities/{id}                                 any scope, or admin
 //
-// Identities are read from disk on first use and again whenever identity.toml or clients.json
-// changes, so the CLI never needs to talk to a running daemon to change them.
+//	core (scope "keys")
+//	GET  /v1/identities/{id}/keys
+//	POST /v1/identities/{id}/keys                            {purpose: "aauth-ephemeral"} -> a memory key
+//	POST /v1/identities/{id}/keys/{key}/sign/jws             {header, claims} -> {jws}
+//	POST /v1/identities/{id}/keys/{key}/sign/http-message    {method, url, headers, body, signature_key, components} -> {headers}
+//
+//	AAuth module (scope "aauth")
+//	POST /v1/identities/{id}/aauth/sign-request              {method, url, headers, body} -> {headers}
+//	POST /v1/identities/{id}/aauth/challenge                 {method, url, status, headers} -> {action, reason}
+//
+// Every signature passes the key's policy in the core; refusals are 403. There is no endpoint
+// that returns a private key.
 package server
 
 import (
@@ -25,35 +33,26 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/shashimalcse/agentkey/internal/aauthop"
+	"github.com/shashimalcse/agentkey/internal/core"
+	"github.com/shashimalcse/agentkey/internal/httpsig"
 	"github.com/shashimalcse/agentkey/internal/identity"
-	"github.com/shashimalcse/agentkey/internal/keystore"
+	"github.com/shashimalcse/agentkey/internal/modules/aauth"
+	"github.com/shashimalcse/agentkey/internal/policy"
 )
 
 // Version of the API and daemon.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 const maxBody = 8 << 20
 
-// Server serves the identities under one data dir.
+// Server serves the API for a Core and its modules.
 type Server struct {
-	Identities string // <data dir>/identities
+	Core       *core.Core
+	AAuth      *aauth.Module
 	AdminToken string
 	Logger     *log.Logger
-
-	mu      sync.Mutex
-	entries map[string]*entry
-}
-
-type entry struct {
-	id      *identity.Identity
-	clients map[string]identity.Client
-	stamp   string
-	agent   *aauthop.Agent
-	agentOf string // durable key URI + provider the agent was built for
 }
 
 type peerKey struct{}
@@ -65,8 +64,12 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"version": Version})
 	})
 	mux.HandleFunc("GET /v1/identities/{id}", s.identityInfo)
-	mux.HandleFunc("POST /v1/identities/{id}/aauth/sign-request", s.signRequest)
-	mux.HandleFunc("POST /v1/identities/{id}/aauth/challenge", s.challenge)
+	mux.HandleFunc("GET /v1/identities/{id}/keys", s.listKeys)
+	mux.HandleFunc("POST /v1/identities/{id}/keys", s.createKey)
+	mux.HandleFunc("POST /v1/identities/{id}/keys/{key}/sign/jws", s.signJWS)
+	mux.HandleFunc("POST /v1/identities/{id}/keys/{key}/sign/http-message", s.signHTTP)
+	mux.HandleFunc("POST /v1/identities/{id}/aauth/sign-request", s.aauthSign)
+	mux.HandleFunc("POST /v1/identities/{id}/aauth/challenge", s.aauthChallenge)
 	return mux
 }
 
@@ -80,202 +83,223 @@ func pidOf(r *http.Request) int {
 	return pid
 }
 
-// --- handlers ---------------------------------------------------------------------------------
+// caller is an authorized request.
+type caller struct {
+	id     *identity.Identity
+	client string
+	pid    int
+}
+
+func (c caller) audit(op, detail string) { c.id.Audit(c.client, c.pid, op, detail) }
+
+// --- handlers ----------------------------------------------------------------------------------
 
 func (s *Server) identityInfo(w http.ResponseWriter, r *http.Request) {
-	e, client, ok := s.authorize(w, r, true)
+	c, ok := s.authorize(w, r, "", true)
 	if !ok {
 		return
 	}
-	keys := map[string]any{}
-	for name, k := range e.id.Keys {
-		keys[name] = map[string]any{"purpose": k.Purpose, "alg": k.Alg, "store": k.Store,
-			"hardware": k.Hardware, "public_jwk": k.PublicJWK}
+	keys, err := s.Core.Keys(c.id.Name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	out := map[string]any{"name": e.id.Name, "keys": keys}
-	if a := e.id.AAuth; a != nil {
+	out := map[string]any{"name": c.id.Name, "keys": keys}
+	if a := c.id.AAuth; a != nil {
 		info := map[string]any{"provider": a.Provider, "agent": a.Agent, "durable_key": a.DurableKey,
 			"servers": a.Servers, "token_expires_at": nil}
-		if e.agent != nil {
-			if exp := e.agent.TokenExpiry(); !exp.IsZero() {
-				info["token_expires_at"] = exp.Unix()
-			}
+		if exp := s.AAuth.TokenExpiry(c.id.Name); !exp.IsZero() {
+			info["token_expires_at"] = exp.Unix()
 		}
 		out["aauth"] = info
 	}
-	_ = client
 	writeJSON(w, http.StatusOK, out)
 }
 
-type signRequestBody struct {
-	Method  string            `json:"method"`
-	URL     string            `json:"url"`
-	Headers map[string]string `json:"headers"`
-	Body    []byte            `json:"body"` // base64 in JSON: the exact bytes the client will send
-}
-
-func (s *Server) signRequest(w http.ResponseWriter, r *http.Request) {
-	e, client, ok := s.authorize(w, r, false)
+func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.authorize(w, r, identity.ScopeKeys, false)
 	if !ok {
 		return
 	}
-	var in signRequestBody
+	keys, err := s.Core.Keys(c.id.Name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
+}
+
+func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.authorize(w, r, identity.ScopeKeys, false)
+	if !ok {
+		return
+	}
+	var in struct {
+		Purpose string `json:"purpose"`
+	}
 	if !decode(w, r, &in) {
 		return
 	}
-	agent, err := s.agentFor(e)
+	k, err := s.Core.CreateMemoryKey(c.id.Name, in.Purpose)
+	if s.fail(w, err) {
+		return
+	}
+	c.audit("keys.create", k.Name+" "+k.Purpose+" memory")
+	writeJSON(w, http.StatusOK, k)
+}
+
+func (s *Server) signJWS(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.authorize(w, r, identity.ScopeKeys, false)
+	if !ok {
+		return
+	}
+	var in struct {
+		Header map[string]any `json:"header"`
+		Claims map[string]any `json:"claims"`
+	}
+	if !decodeNumbers(w, r, &in) {
+		return
+	}
+	key := r.PathValue("key")
+	jws, err := s.Core.SignJWS(c.id.Name, key, in.Header, in.Claims)
 	if err != nil {
-		writeError(w, http.StatusConflict, err.Error())
+		c.audit("sign.jws", "REFUSED key="+key+": "+err.Error())
+	}
+	if s.fail(w, err) {
 		return
 	}
-	headers, err := agent.SignRequest(r.Context(), in.Method, in.URL, in.Headers, in.Body)
-	switch {
-	case errors.Is(err, aauthop.ErrNotAllowed):
-		e.id.Audit(client, pidOf(r), "aauth.sign-request", "REFUSED "+in.Method+" "+in.URL)
-		writeError(w, http.StatusForbidden, fmt.Sprintf("%s is not one of identity %s's AAuth servers", in.URL, e.id.Name))
-		return
-	case err != nil:
-		e.id.Audit(client, pidOf(r), "aauth.sign-request", "ERROR "+in.Method+" "+in.URL+": "+err.Error())
-		writeError(w, http.StatusServiceUnavailable, err.Error())
+	c.audit("sign.jws", fmt.Sprintf("key=%s typ=%v", key, in.Header["typ"]))
+	writeJSON(w, http.StatusOK, map[string]string{"jws": jws})
+}
+
+type httpMessageBody struct {
+	Method       string            `json:"method"`
+	URL          string            `json:"url"`
+	Headers      map[string]string `json:"headers"`
+	Body         []byte            `json:"body"` // base64: the exact bytes the client will send
+	SignatureKey struct {
+		Scheme string `json:"scheme"`
+		JWT    string `json:"jwt"`
+	} `json:"signature_key"`
+	Components []string `json:"components"`
+}
+
+func (s *Server) signHTTP(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.authorize(w, r, identity.ScopeKeys, false)
+	if !ok {
 		return
 	}
-	e.id.Audit(client, pidOf(r), "aauth.sign-request", in.Method+" "+in.URL+" "+describeRPC(in.Body))
-	s.logf("SIGN %s %s %s %s", e.id.Name, in.Method, in.URL, describeRPC(in.Body))
+	var in httpMessageBody
+	if !decode(w, r, &in) {
+		return
+	}
+	key := r.PathValue("key")
+	headers, err := s.Core.SignHTTP(c.id.Name, key, core.HTTPRequest{
+		Message: httpsig.Message{Method: in.Method, URL: in.URL, Headers: in.Headers, Body: in.Body},
+		Scheme:  in.SignatureKey.Scheme, JWT: in.SignatureKey.JWT, Components: in.Components,
+	})
+	detail := fmt.Sprintf("key=%s %s %s %s", key, in.SignatureKey.Scheme, in.Method, in.URL)
+	if err != nil {
+		c.audit("sign.http-message", "REFUSED "+detail+": "+err.Error())
+	}
+	if s.fail(w, err) {
+		return
+	}
+	c.audit("sign.http-message", detail)
 	writeJSON(w, http.StatusOK, map[string]any{"headers": headers})
 }
 
-type challengeBody struct {
-	Method  string            `json:"method"`
-	URL     string            `json:"url"`
-	Status  int               `json:"status"`
-	Headers map[string]string `json:"headers"`
-}
-
-func (s *Server) challenge(w http.ResponseWriter, r *http.Request) {
-	e, client, ok := s.authorize(w, r, false)
+func (s *Server) aauthSign(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.authorize(w, r, identity.ScopeAAuth, false)
 	if !ok {
 		return
 	}
-	var in challengeBody
+	var in httpMessageBody
 	if !decode(w, r, &in) {
 		return
 	}
-	agent, err := s.agentFor(e)
+	headers, err := s.AAuth.SignRequest(r.Context(), c.id.Name, in.Method, in.URL, in.Headers, in.Body)
 	if err != nil {
-		writeError(w, http.StatusConflict, err.Error())
+		c.audit("aauth.sign-request", "REFUSED "+in.Method+" "+in.URL+": "+err.Error())
+	}
+	if s.fail(w, err) {
 		return
 	}
-	action, reason := agent.Challenge(in.URL, in.Status, in.Headers)
-	e.id.Audit(client, pidOf(r), "aauth.challenge", fmt.Sprintf("%d %s -> %s (%s)", in.Status, in.URL, action, reason))
-	s.logf("CHALLENGE %s %d %s -> %s (%s)", e.id.Name, in.Status, in.URL, action, reason)
+	c.audit("aauth.sign-request", in.Method+" "+in.URL+" "+describeRPC(in.Body))
+	s.logf("SIGN %s %s %s %s", c.id.Name, in.Method, in.URL, describeRPC(in.Body))
+	writeJSON(w, http.StatusOK, map[string]any{"headers": headers})
+}
+
+func (s *Server) aauthChallenge(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.authorize(w, r, identity.ScopeAAuth, false)
+	if !ok {
+		return
+	}
+	var in struct {
+		Method  string            `json:"method"`
+		URL     string            `json:"url"`
+		Status  int               `json:"status"`
+		Headers map[string]string `json:"headers"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	action, reason, err := s.AAuth.Challenge(c.id.Name, in.URL, in.Status, in.Headers)
+	if s.fail(w, err) {
+		return
+	}
+	c.audit("aauth.challenge", fmt.Sprintf("%d %s -> %s (%s)", in.Status, in.URL, action, reason))
+	s.logf("CHALLENGE %s %d %s -> %s (%s)", c.id.Name, in.Status, in.URL, action, reason)
 	writeJSON(w, http.StatusOK, map[string]string{"action": action, "reason": reason})
 }
 
-// --- identities ---------------------------------------------------------------------------------
+// --- auth ----------------------------------------------------------------------------------------
 
-// authorize loads the identity and checks the caller's token: a client token for it, or (when
-// admin is allowed) the admin token. It writes the error response itself.
-func (s *Server) authorize(w http.ResponseWriter, r *http.Request, admin bool) (*entry, string, bool) {
+// authorize loads the identity and checks the token: a client token with scope (any scope when
+// scope is ""), or the admin token when admin is allowed. It writes the error itself.
+func (s *Server) authorize(w http.ResponseWriter, r *http.Request, scope string, admin bool) (caller, bool) {
 	name := r.PathValue("id")
-	e, err := s.entry(name)
+	id, clients, err := s.Core.Identity(name)
 	if err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
 			writeError(w, http.StatusNotFound, err.Error())
 		} else {
 			writeError(w, http.StatusInternalServerError, err.Error())
 		}
-		return nil, "", false
+		return caller{}, false
 	}
 	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "AgentKey ")
 	if admin && s.AdminToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.AdminToken)) == 1 {
-		return e, "admin", true
+		return caller{id: id, client: "admin", pid: pidOf(r)}, true
 	}
-	client := identity.ClientFor(e.clients, token)
+	client := identity.ClientFor(clients, token)
 	if client == "" {
 		writeError(w, http.StatusUnauthorized, "missing or wrong client token for identity "+name)
-		return nil, "", false
+		return caller{}, false
 	}
-	return e, client, true
+	if scope != "" && !clients[client].Has(scope) {
+		writeError(w, http.StatusForbidden, fmt.Sprintf("client %s lacks scope %q on identity %s", client, scope, name))
+		return caller{}, false
+	}
+	return caller{id: id, client: client, pid: pidOf(r)}, true
 }
 
-// entry returns the identity, reloading it when its files changed.
-func (s *Server) entry(name string) (*entry, error) {
-	if err := identity.ValidateName(name); err != nil {
-		return nil, fmt.Errorf("%w: %s", identity.ErrNotFound, name)
+// fail writes the error response for err (nil: nothing written, false returned).
+func (s *Server) fail(w http.ResponseWriter, err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case policy.IsRefused(err):
+		writeError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, core.ErrNoKey), errors.Is(err, identity.ErrNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	default:
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 	}
-	dir := identity.Path(s.Identities, name)
-	stamp := stampOf(identity.ConfigFiles(dir))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.entries == nil {
-		s.entries = map[string]*entry{}
-	}
-	if e := s.entries[name]; e != nil && e.stamp == stamp {
-		return e, nil
-	}
-	id, err := identity.Load(s.Identities, name)
-	if err != nil {
-		delete(s.entries, name)
-		return nil, err
-	}
-	clients, err := id.Clients()
-	if err != nil {
-		return nil, err
-	}
-	e := &entry{id: id, clients: clients, stamp: stamp}
-	if old := s.entries[name]; old != nil { // keep the ephemeral key and token across edits
-		e.agent, e.agentOf = old.agent, old.agentOf
-	}
-	s.entries[name] = e
-	return e, nil
+	return true
 }
 
-// agentFor returns the identity's AAuth agent, building it when its durable key or provider
-// changed, and applying the current server list.
-func (s *Server) agentFor(e *entry) (*aauthop.Agent, error) {
-	a := e.id.AAuth
-	if a == nil || a.Agent == "" {
-		return nil, fmt.Errorf("identity %s is not enrolled with an AAuth provider", e.id.Name)
-	}
-	k := e.id.Keys[a.DurableKey]
-	if k == nil {
-		return nil, fmt.Errorf("identity %s: durable key %q is missing", e.id.Name, a.DurableKey)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	of := k.URI + "|" + a.Provider
-	if e.agent == nil || e.agentOf != of {
-		durable, err := keystore.Open(k.URI)
-		if err != nil {
-			return nil, fmt.Errorf("identity %s: durable key: %w", e.id.Name, err)
-		}
-		agent, err := aauthop.New(a.Provider, durable, a.Servers)
-		if err != nil {
-			return nil, err
-		}
-		e.agent, e.agentOf = agent, of
-		s.logf("identity %s: %s via %s", e.id.Name, a.Agent, a.Provider)
-		return agent, nil
-	}
-	if err := e.agent.SetServers(a.Servers); err != nil {
-		return nil, err
-	}
-	return e.agent, nil
-}
-
-func stampOf(files []string) string {
-	var b strings.Builder
-	for _, f := range files {
-		if st, err := os.Stat(f); err == nil {
-			fmt.Fprintf(&b, "%d.%d;", st.ModTime().UnixNano(), st.Size())
-		} else {
-			b.WriteString("-;")
-		}
-	}
-	return b.String()
-}
-
-// --- listening ---------------------------------------------------------------------------------
+// --- listening -------------------------------------------------------------------------------------
 
 // Listen binds the socket (0600). It refuses when a daemon already answers there and removes a
 // stale socket left by one that died.
@@ -300,7 +324,7 @@ func Listen(path string) (net.Listener, error) {
 	return l, nil
 }
 
-// --- helpers -------------------------------------------------------------------------------------
+// --- helpers ---------------------------------------------------------------------------------------
 
 func (s *Server) logf(format string, args ...any) {
 	if s.Logger != nil {
@@ -309,7 +333,17 @@ func (s *Server) logf(format string, args ...any) {
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "bad request: "+err.Error())
+		return false
+	}
+	return true
+}
+
+// decodeNumbers keeps JSON numbers exact (claims like iat and exp).
+func decodeNumbers(w http.ResponseWriter, r *http.Request, v any) bool {
 	dec := json.NewDecoder(io.LimitReader(r.Body, maxBody))
+	dec.UseNumber()
 	if err := dec.Decode(v); err != nil {
 		writeError(w, http.StatusBadRequest, "bad request: "+err.Error())
 		return false

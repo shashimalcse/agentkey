@@ -1,18 +1,19 @@
 # agentkey
 
-An agent's keys, held by a small per-user service that performs **typed signing operations** for
-the protocols agents use to prove who they are. The agent can use its keys but never read them.
+An agent's keys, held by a small per-user service. The agent can use its keys but never read
+them, and each key can only sign what its purpose allows.
 
 * **agentkeyd** (`agentkey serve`): one background service per user, serving many identities over
   a local socket.
-* **agentkey**: the CLI to enroll identities, grant agents access, and inspect state.
+* **agentkey**: the CLI to enroll identities, create keys, grant agents access, and inspect state.
 
-Status: early. AAuth works today, with keys in files. Planned: hardware keys (Secure Enclave, TPM,
-Windows), OAuth `private_key_jwt` client assertions and DPoP proofs.
+agentkey is protocol-neutral. Its core signs in two formats, **JWS** and **HTTP message
+signatures** (RFC 9421), and checks every signature against the key's **policy**. Protocols are
+modules on top: AAuth runs inside the daemon today; OAuth `private_key_jwt` client assertions and
+DPoP proofs work through the core's JWS signing.
 
-Built on [aauth-go](https://github.com/aauth-dev/aauth-go) (AAuth agent, provider and resource
-code) and [`go.step.sm/crypto/kms`](https://pkg.go.dev/go.step.sm/crypto/kms) (one `crypto.Signer`
-interface over files, Secure Enclave, TPM, Windows, PKCS#11 and YubiKey).
+Status: early. Keys are in files today. Planned: hardware keys (Secure Enclave, TPM, Windows),
+OAuth and DPoP modules with one-call endpoints, client libraries.
 
 ## Quick start
 
@@ -33,10 +34,26 @@ sends the request itself.
 
 | | |
 |---|---|
-| **Identity** | One agent's keys and protocol settings, for example `my-agent`. Identities never share keys |
-| **Key** | A private key in a key store, named by a URI, with one **purpose** (`aauth-durable` today; `oauth-client`, `dpop` later) |
-| **Operation** | What a caller may ask for. The service builds what it signs; there is no "sign these bytes" |
-| **Client** | A program allowed to call an identity, holding a client token (only its SHA-256 is stored) |
+| **Identity** | One agent's keys and settings, for example `my-agent`. Identities never share keys |
+| **Key** | A private key in a store, named by a URI, with one **purpose** fixed at creation |
+| **Purpose** | Which format the key may sign, and the policy checked on every signature (below) |
+| **Format** | `jws` (compact JWS) or `http-message` (RFC 9421 with a `Signature-Key` header). agentkey builds what it signs; there is no "sign these bytes" |
+| **Module** | A protocol flow built on the core: AAuth today |
+| **Client** | A program allowed to call an identity, with a token (stored only as a SHA-256 hash) and **scopes** |
+
+## Purposes and their policies
+
+| Purpose | Signs | Only when |
+|---|---|---|
+| `aauth-durable` | JWS | A naming JWT (`typ: jkt-s256+jwt`) whose `cnf.jwk` is an `aauth-ephemeral` key the identity holds **inside agentkey**, `iss` is this key's `urn:jkt:sha-256:` URI, lifetime ≤ 10 min, a `jti` |
+| | HTTP message | `POST` to the identity's provider token endpoint, `Signature-Key: hwk` (enrollment) |
+| `aauth-ephemeral` | HTTP message | A request to one of the identity's servers with a token whose `cnf.jwk` is this key (`jwt`), or the provider refresh with a naming JWT for this key (`jkt-jwt`). Lives in memory only |
+| `oauth-client` | JWS | `iss = sub =` the configured `client_id`, every `aud` in the allowed list, `exp` within the maximum lifetime (default 5 min), a `jti` |
+| `dpop` | JWS | `typ: dpop+jwt`, header `jwk` = this key, `htu` under an allowed origin with no query or fragment, `iat` now, a `jti` |
+| `raw` | Both | Anything. Only for keys created as `raw`; the CLI warns |
+
+So a leaked client token can't make the durable key vouch for a key the attacker holds, mint
+assertions for another server, or sign proofs for another origin.
 
 ## Commands
 
@@ -44,12 +61,14 @@ sends the request itself.
 |---|---|
 | `agentkey serve` | Run agentkeyd in the foreground |
 | `agentkey start` / `stop` | Run it in the background (log in `<data>/agentkeyd.log`) / stop it |
-| `agentkey status [ID] [--json]` | The daemon, each identity's agent, provider, token expiry, servers, keys, clients |
+| `agentkey status [ID] [--json]` | The daemon; each identity's agent, provider, token expiry, servers, keys, clients |
 | `agentkey identity create\|list\|show ID` | Manage identities |
-| `agentkey aauth enroll ID --provider URL --code CODE [--name NAME] [--alg Ed25519\|ES256]` | Create the durable key and enroll it (`hwk`). The key is deleted if the provider refuses |
+| `agentkey key create ID NAME --purpose P [--alg ES256\|Ed25519] [...]` | A key for `oauth-client` (`--client-id`, `--audience`…, `--max-lifetime`), `dpop` (`--origin`…) or `raw` |
+| `agentkey key list ID` / `key delete ID NAME` | List or delete keys |
+| `agentkey aauth enroll ID --provider URL --code CODE [--name NAME] [--alg Ed25519\|ES256]` | Create the durable key and enroll it. The key is deleted if the provider refuses |
 | `agentkey aauth import ID DIR` | Take over an existing enrolled identity (a folder with `durable.key`, PKCS#8 PEM, and `enrollment.json` with `agent_provider` and `agent`) without re-enrolling |
-| `agentkey aauth servers ID [list\|add\|remove\|set] [URL...]` | What the identity may sign for (https; same origin, path prefix) |
-| `agentkey grant ID --client NAME [--out FILE]` | Issue a client token (replaces that client's previous one) |
+| `agentkey aauth servers ID [list\|add\|remove\|set] [URL...]` | What the identity's ephemeral keys may sign requests for |
+| `agentkey grant ID --client NAME [--scope S]... [--out FILE]` | Issue a client token with scopes `keys`, `aauth`, `oauth`, `dpop` (default `aauth`) |
 | `agentkey revoke ID --client NAME` | Remove a client; effective immediately |
 | `agentkey retire ID [--yes]` | Delete the identity and its keys. AAuth has no revocation endpoint: remove the enrollment at the provider too |
 
@@ -58,39 +77,53 @@ The CLI edits files; a running daemon picks up the change on the next request.
 ## Local API (v1)
 
 HTTP with JSON over the unix socket `<data>/agentkeyd.sock` (0600). Every call sends
-`Authorization: AgentKey <token>`.
+`Authorization: AgentKey <token>`. Policy refusals are `403`.
 
-| Call | Input | Output |
+| Call | Scope | Input → output |
 |---|---|---|
-| `GET /v1/health` (no token) | | `{version}` |
-| `GET /v1/identities/{id}` | | name, keys (public), AAuth agent, provider, servers, `token_expires_at` |
-| `POST /v1/identities/{id}/aauth/sign-request` | `method`, `url`, `headers`, `body` (base64, the exact bytes) | `{headers}` to add: `Signature-Key`, `Signature-Input`, `Signature`, `Content-Digest` |
-| `POST /v1/identities/{id}/aauth/challenge` | `method`, `url`, `status`, `headers` of the response | `{action: retry\|fail, reason}` |
+| `GET /v1/health` | none | `{version}` |
+| `GET /v1/identities/{id}` | any (or the CLI's admin token) | keys (public), AAuth agent, provider, servers, `token_expires_at` |
+| `GET /v1/identities/{id}/keys` | `keys` | `{keys}`: name, purpose, store, alg, public JWK |
+| `POST /v1/identities/{id}/keys` | `keys` | `{purpose: "aauth-ephemeral"}` → a new in-memory key |
+| `POST /v1/identities/{id}/keys/{key}/sign/jws` | `keys` | `{header, claims}` → `{jws}`; agentkey sets `alg`, and `jwk` or `kid` as the purpose requires |
+| `POST /v1/identities/{id}/keys/{key}/sign/http-message` | `keys` | `{method, url, headers, body, signature_key: {scheme, jwt}, components}` → `{headers}` |
+| `POST /v1/identities/{id}/aauth/sign-request` | `aauth` | `{method, url, headers, body}` → `{headers}`: the module refreshes the agent token as needed |
+| `POST /v1/identities/{id}/aauth/challenge` | `aauth` | `{method, url, status, headers}` → `{action: retry\|fail, reason}` |
 
-A client token works for its identity only. The admin token (`<data>/admin.token`, written by the
-daemon for the CLI) can read identity details but not sign. Each operation goes to the identity's
-`audit.log` with the client's name and process id.
+`body` is base64 of the exact bytes the client will send; `url` is the exact URL (the signed
+`@authority` is its host as sent). Each call goes to the identity's `audit.log` with the client's
+name and process id. No call returns a private key.
 
 ## Files
 
 | Path | Holds |
 |---|---|
 | `<data>` | macOS `~/Library/Application Support/agentkey`, Linux `$XDG_DATA_HOME/agentkey`, Windows `%LOCALAPPDATA%\agentkey`; `AGENTKEY_HOME` overrides |
-| `<data>/identities/<id>/identity.toml` | Keys (URI, purpose, algorithm, public JWK), AAuth provider, agent, servers. No private key |
-| `<data>/identities/<id>/aauth-durable.pem` | The durable key, **file store only** (0600). Hardware stores keep nothing here |
-| `<data>/identities/<id>/clients.json` | Client names and token hashes |
+| `<data>/identities/<id>/identity.toml` | Keys (URI, purpose, algorithm, public JWK), AAuth provider, agent, servers, OAuth and DPoP policy settings. No private key |
+| `<data>/identities/<id>/<key>.pem` | A key in the **file** store (0600). Hardware stores keep nothing usable here |
+| `<data>/identities/<id>/clients.json` | Client names, token hashes, scopes |
 | `<data>/identities/<id>/audit.log` | One line per operation |
 
-## AAuth details
+## AAuth module
 
-* **Durable key:** enrolls with `hwk`, then names each new ephemeral key in a `jkt-jwt` at refresh.
-  It never signs a request to a resource.
-* **Ephemeral key:** Ed25519, in memory only, new on each daemon start.
-* **Agent token:** cached until 5 minutes before its own `exp`, on the wall clock (a monotonic
-  deadline goes wrong after a laptop sleeps).
+* **Enrollment:** the durable key signs the provider's token request with `hwk`.
+* **Refresh:** a new `aauth-ephemeral` key in memory; the durable key signs a naming JWT for it;
+  the ephemeral key signs the refresh request with `jkt-jwt`.
+* **Requests:** the ephemeral key signs with `jwt`, presenting the agent token, cached until
+  5 minutes before its own `exp` on the wall clock.
 * **Challenges:** `invalid_input` adds the required components for that origin; `expired_jwt` and
   `revoked_jwt` drop the token; `agent-token` retries; anything needing a person server fails for
   now.
+
+A client with the `keys` scope can run the same flow itself through the core endpoints (an
+in-memory key, a naming JWT, signed requests), under the same policies.
+
+## Implementation
+
+The binary depends only on [`go.step.sm/crypto/kms`](https://pkg.go.dev/go.step.sm/crypto/kms)
+(key stores) and a TOML parser. JWS, JWKs and thumbprints, RFC 9421 signing, `Content-Digest` and
+the needed subset of structured fields are implemented here, in `internal/jose`,
+`internal/httpsig` and `internal/sfv`.
 
 ## Tests
 
@@ -98,16 +131,24 @@ daemon for the CLI) can read identity details but not sign. Each operation goes 
 go test ./...
 ```
 
-The end-to-end test runs aauth-go's own agent provider and resource guard in-process: it enrolls
-through the CLI, signs through the daemon's real socket, and the resource verifies the request.
-It also checks wrong and admin tokens, foreign servers, challenges, revocation and `retire`.
+* **Formats:** JWKs and thumbprints are compared with [aauth-go](https://github.com/aauth-dev/aauth-go);
+  RFC 9421 signatures are verified by [yaronf/httpsign](https://github.com/yaronf/httpsign); one
+  signature base is checked byte for byte.
+* **Policies:** refusal tests for every purpose (a naming JWT for a foreign key, a foreign `aud`, a
+  foreign `htu`, lifetimes, extra claims, wrong schemes and URLs).
+* **End to end, for Ed25519 and ES256:** aauth-go's agent provider and resource guard run in-process.
+  The test enrolls through the CLI, signs through the daemon's socket with the AAuth module and,
+  separately, with only the core endpoints (as a client library would), and the resource verifies
+  both. It also covers scopes, client assertions, DPoP proofs, revocation and `retire`.
+
+These test-only imports aren't compiled into the binary.
 
 ## Using it from an agent
 
-An agent calls the local API directly, or through a small adapter in its own language: before
-each request to an AAuth server, `sign-request`; on a 401 with `AAuth-Requirement` or
-`Signature-Error`, `challenge`, and sign again on `retry`. For HTTP clients with an auth hook
-(Python's `httpx.Auth`, a `fetch` wrapper), that is a few dozen lines.
+Through a small adapter in the agent's language: before each request to an AAuth server, call
+`aauth/sign-request`; on a 401 with `AAuth-Requirement` or `Signature-Error`, call `aauth/challenge`,
+and sign again on `retry`. For HTTP clients with an auth hook (Python's `httpx.Auth`, a `fetch`
+wrapper), that is a few dozen lines. For OAuth and DPoP, call `sign/jws` with the claims.
 
 Planned: client libraries for Python, TypeScript and Go, and `agentkey mcp-bridge`, a stdio MCP
 server that signs for MCP clients that can't be changed.

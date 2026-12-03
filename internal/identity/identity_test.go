@@ -55,7 +55,7 @@ func TestNamesAreValidated(t *testing.T) {
 
 func TestClientTokensAreHashedAndRevocable(t *testing.T) {
 	id, _ := Create(t.TempDir(), "hermes")
-	tok, err := id.Grant("hermes-plugin")
+	tok, err := id.Grant("hermes-plugin", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestClientTokensAreHashedAndRevocable(t *testing.T) {
 	if ClientFor(clients, tok) != "hermes-plugin" || ClientFor(clients, tok+"x") != "" || ClientFor(clients, "") != "" {
 		t.Fatal("token lookup is wrong")
 	}
-	again, _ := id.Grant("hermes-plugin") // re-grant replaces the old token
+	again, _ := id.Grant("hermes-plugin", nil) // re-grant replaces the old token
 	clients, _ = id.Clients()
 	if ClientFor(clients, tok) != "" || ClientFor(clients, again) != "hermes-plugin" {
 		t.Fatal("re-grant did not replace the token")
@@ -78,5 +78,21 @@ func TestClientTokensAreHashedAndRevocable(t *testing.T) {
 	clients, _ = id.Clients()
 	if ClientFor(clients, again) != "" {
 		t.Fatal("revoked token still accepted")
+	}
+}
+
+func TestScopes(t *testing.T) {
+	id, _ := Create(t.TempDir(), "agent")
+	if _, err := id.Grant("c", []string{"bogus"}); err == nil {
+		t.Fatal("accepted an unknown scope")
+	}
+	tok, _ := id.Grant("c", []string{ScopeKeys, ScopeDPoP})
+	clients, _ := id.Clients()
+	c := clients[ClientFor(clients, tok)]
+	if !c.Has(ScopeKeys) || !c.Has(ScopeDPoP) || c.Has(ScopeAAuth) {
+		t.Fatalf("scopes %v", c.Scopes)
+	}
+	if !(Client{}).Has(ScopeAAuth) || (Client{}).Has(ScopeKeys) {
+		t.Fatal("a client without scopes should have aauth only")
 	}
 }

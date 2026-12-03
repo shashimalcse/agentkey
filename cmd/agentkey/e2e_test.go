@@ -1,13 +1,15 @@
 package main
 
-// End to end, in-process: aauth-go's own agent provider and resource guard, the agentkey CLI
-// (enroll, servers, grant, status, retire) and the daemon's API over a real unix socket.
+// End to end, in-process, for Ed25519 and ES256 durable keys: aauth-go's own agent provider and
+// resource guard (test-only: an independent AAuth implementation), the agentkey CLI, and the
+// daemon's API over a real unix socket.
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,9 +18,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
-	aauth "github.com/aauth-dev/aauth-go"
+	aauthgo "github.com/aauth-dev/aauth-go"
 	"github.com/aauth-dev/aauth-go/agentprovider"
+	"github.com/shashimalcse/agentkey/internal/core"
+	"github.com/shashimalcse/agentkey/internal/jose"
+	"github.com/shashimalcse/agentkey/internal/modules/aauth"
 	"github.com/shashimalcse/agentkey/internal/paths"
 	"github.com/shashimalcse/agentkey/internal/server"
 )
@@ -57,151 +63,306 @@ func (r *testRegistrar) AuthorizeRefresh(_ context.Context, req *agentprovider.R
 	return &agentprovider.Registration{Name: name}, nil
 }
 
-func TestEndToEnd(t *testing.T) {
+func (r *testRegistrar) AuthorizeSubagent(context.Context, *agentprovider.SubagentRequest) (*agentprovider.SubagentGrant, error) {
+	return nil, errors.New("no sub-agents")
+}
+
+type world struct {
+	t        *testing.T
+	home     string
+	provider *httptest.Server
+	resource *httptest.Server
+	api      *http.Client
+}
+
+func newWorld(t *testing.T) *world {
 	home, err := os.MkdirTemp("/tmp", "ak") // short: unix socket paths are limited to 104 bytes
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(home) })
 	t.Setenv("AGENTKEY_HOME", home)
+	w := &world{t: t, home: home}
 
-	// The agent provider.
 	pmux := http.NewServeMux()
-	ps := httptest.NewServer(pmux)
-	defer ps.Close()
-	apKey, _ := aauth.GenerateKey(aauth.AlgEd25519)
-	ap, err := agentprovider.New(agentprovider.Config{Issuer: ps.URL, Key: apKey,
+	w.provider = httptest.NewServer(pmux)
+	t.Cleanup(w.provider.Close)
+	apKey, _ := aauthgo.GenerateKey(aauthgo.AlgEd25519)
+	ap, err := agentprovider.New(agentprovider.Config{Issuer: w.provider.URL, Key: apKey,
 		Registrar: &testRegistrar{code: "c0de", enrolled: map[string]string{}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ap.Register(pmux)
 
-	// A resource that requires an agent identity.
 	rmux := http.NewServeMux()
-	rs := httptest.NewTLSServer(rmux)
-	defer rs.Close()
-	guard, err := aauth.NewResourceGuard(aauth.ResourceGuardConfig{Resource: rs.URL, Verify: aauth.TokenVerifyOptions{
-		Resolver: aauth.NewJWKSResolver(http.DefaultClient), InsecureSkipIdentifierCheck: true}})
+	w.resource = httptest.NewTLSServer(rmux)
+	t.Cleanup(w.resource.Close)
+	guard, err := aauthgo.NewResourceGuard(aauthgo.ResourceGuardConfig{Resource: w.resource.URL, Verify: aauthgo.TokenVerifyOptions{
+		Resolver: aauthgo.NewJWKSResolver(http.DefaultClient), InsecureSkipIdentifierCheck: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rmux.Handle("/mcp", guard.Require(aauth.Access{Level: aauth.AccessAgent}, http.HandlerFunc(
-		func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("verified")) })))
+	rmux.Handle("/mcp", guard.Require(aauthgo.Access{Level: aauthgo.AccessAgent}, http.HandlerFunc(
+		func(rw http.ResponseWriter, _ *http.Request) { rw.Write([]byte("verified")) })))
 
-	cmd := func(args ...string) string {
-		t.Helper()
-		var out bytes.Buffer
-		if err := run(args, &out); err != nil {
-			t.Fatalf("agentkey %s: %v\n%s", strings.Join(args, " "), err, out.String())
-		}
-		return out.String()
-	}
-	out := cmd("aauth", "enroll", "hermes", "--provider", ps.URL, "--code", "c0de")
-	if !strings.Contains(out, "aauth:hermes@") {
-		t.Fatalf("enroll: %s", out)
-	}
-	var tmp bytes.Buffer
-	if err := run([]string{"aauth", "enroll", "hermes", "--provider", ps.URL, "--code", "x"}, &tmp); err == nil {
-		t.Fatal("a second enrollment of the same identity was allowed")
-	}
-	cmd("aauth", "servers", "hermes", "add", rs.URL+"/mcp")
-	tokFile := filepath.Join(home, "client.token")
-	cmd("grant", "hermes", "--client", "test", "--out", tokFile)
-	tok, _ := os.ReadFile(tokFile)
-
-	// The daemon, on a real socket.
 	l, err := server.Listen(paths.Socket(home))
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &server.Server{Identities: paths.Identities(home), AdminToken: "admin-secret"}
-	hs := &http.Server{Handler: srv.Handler(), ConnContext: server.ConnContext}
+	cr := core.New(paths.Identities(home))
+	hs := &http.Server{Handler: (&server.Server{Core: cr, AAuth: aauth.New(cr), AdminToken: "admin-secret"}).Handler(),
+		ConnContext: server.ConnContext}
 	go hs.Serve(l)
-	defer hs.Close()
-	api := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+	t.Cleanup(func() { hs.Close() })
+	w.api = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", paths.Socket(home))
 	}}}
-	call := func(method, path, token string, body any) (int, map[string]any) {
-		var buf bytes.Buffer
-		if body != nil {
-			json.NewEncoder(&buf).Encode(body)
-		}
-		req, _ := http.NewRequest(method, "http://agentkeyd"+path, &buf)
-		req.Header.Set("Authorization", "AgentKey "+token)
-		res, err := api.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer res.Body.Close()
-		var m map[string]any
-		json.NewDecoder(res.Body).Decode(&m)
-		return res.StatusCode, m
-	}
+	return w
+}
 
-	payload := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami"}}`)
-	signReq := map[string]any{"method": "POST", "url": rs.URL + "/mcp",
-		"headers": map[string]string{"Content-Type": "application/json"}, "body": payload}
-	if code, _ := call("POST", "/v1/identities/hermes/aauth/sign-request", "wrong", signReq); code != 401 {
-		t.Fatalf("wrong token: %d", code)
+func (w *world) cmd(args ...string) string {
+	w.t.Helper()
+	var out bytes.Buffer
+	if err := run(args, &out); err != nil {
+		w.t.Fatalf("agentkey %s: %v\n%s", strings.Join(args, " "), err, out.String())
 	}
-	if code, _ := call("POST", "/v1/identities/hermes/aauth/sign-request", "admin-secret", signReq); code != 401 {
-		t.Fatalf("the admin token signed: %d", code)
-	}
-	if code, _ := call("POST", "/v1/identities/hermes/aauth/sign-request", string(tok),
-		map[string]any{"method": "GET", "url": "https://evil.example/mcp"}); code != 403 {
-		t.Fatalf("foreign server: %d", code)
-	}
-	code, signed := call("POST", "/v1/identities/hermes/aauth/sign-request", string(tok), signReq)
-	if code != 200 {
-		t.Fatalf("sign-request: %d %v", code, signed)
-	}
+	return out.String()
+}
 
-	// The resource verifies the signature, the agent token and its binding.
-	req, _ := http.NewRequest("POST", rs.URL+"/mcp", bytes.NewReader(payload))
-	req.Header.Set("Content-Type", "application/json")
-	for k, v := range signed["headers"].(map[string]any) {
+func (w *world) grant(id, client string, scopes ...string) string {
+	args := []string{"grant", id, "--client", client, "--out", filepath.Join(w.home, client+".token")}
+	for _, s := range scopes {
+		args = append(args, "--scope", s)
+	}
+	w.cmd(args...)
+	tok, _ := os.ReadFile(filepath.Join(w.home, client+".token"))
+	return string(tok)
+}
+
+func (w *world) call(method, path, token string, body any) (int, map[string]any) {
+	w.t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		json.NewEncoder(&buf).Encode(body)
+	}
+	req, _ := http.NewRequest(method, "http://agentkeyd"+path, &buf)
+	req.Header.Set("Authorization", "AgentKey "+token)
+	res, err := w.api.Do(req)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var m map[string]any
+	json.NewDecoder(res.Body).Decode(&m)
+	return res.StatusCode, m
+}
+
+// send sends a request with signature headers to url and returns the status.
+func send(t *testing.T, client *http.Client, method, url string, body []byte, headers map[string]string, signed map[string]any) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(method, url, bytes.NewReader(body))
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	for k, v := range signed {
 		req.Header.Set(k, v.(string))
 	}
-	res, err := rs.Client().Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.StatusCode != 200 {
-		t.Fatalf("resource refused the signed request: %d %s %s", res.StatusCode,
-			res.Header.Get("Signature-Error"), res.Header.Get("AAuth-Requirement"))
+	return res
+}
+
+var payload = []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami"}}`)
+var jsonCT = map[string]string{"Content-Type": "application/json"}
+
+func TestEndToEnd(t *testing.T) {
+	for _, alg := range []string{"Ed25519", "ES256"} {
+		t.Run(alg, func(t *testing.T) { endToEnd(t, alg) })
 	}
-	// Unsigned: the resource challenges, and the daemon says a new signature meets it.
-	res, _ = rs.Client().Post(rs.URL+"/mcp", "application/json", bytes.NewReader(payload))
+}
+
+func endToEnd(t *testing.T, alg string) {
+	w := newWorld(t)
+	mcp := w.resource.URL + "/mcp"
+	if out := w.cmd("aauth", "enroll", "agent", "--provider", w.provider.URL, "--code", "c0de", "--alg", alg); !strings.Contains(out, "aauth:agent@") {
+		t.Fatalf("enroll: %s", out)
+	}
+	var tmp bytes.Buffer
+	if err := run([]string{"aauth", "enroll", "agent", "--provider", w.provider.URL, "--code", "x"}, &tmp); err == nil {
+		t.Fatal("a second enrollment of the same identity was allowed")
+	}
+	w.cmd("aauth", "servers", "agent", "add", mcp)
+	agentTok := w.grant("agent", "agent")             // scope aauth (default)
+	libTok := w.grant("agent", "lib", "keys")         // the core only
+	signReq := map[string]any{"method": "POST", "url": mcp, "headers": jsonCT, "body": payload}
+
+	// --- the AAuth module --------------------------------------------------------------------------
+	if code, _ := w.call("POST", "/v1/identities/agent/aauth/sign-request", "wrong", signReq); code != 401 {
+		t.Fatalf("wrong token: %d", code)
+	}
+	if code, _ := w.call("POST", "/v1/identities/agent/aauth/sign-request", "admin-secret", signReq); code != 401 {
+		t.Fatalf("the admin token signed: %d", code)
+	}
+	if code, _ := w.call("POST", "/v1/identities/agent/aauth/sign-request", libTok, signReq); code != 403 {
+		t.Fatalf("a keys-only client used the AAuth module: %d", code)
+	}
+	if code, _ := w.call("POST", "/v1/identities/agent/aauth/sign-request", agentTok,
+		map[string]any{"method": "GET", "url": "https://evil.example/mcp"}); code != 403 {
+		t.Fatalf("foreign server: %d", code)
+	}
+	code, signed := w.call("POST", "/v1/identities/agent/aauth/sign-request", agentTok, signReq)
+	if code != 200 {
+		t.Fatalf("sign-request: %d %v", code, signed)
+	}
+	if res := send(t, w.resource.Client(), "POST", mcp, payload, jsonCT, signed["headers"].(map[string]any)); res.StatusCode != 200 {
+		t.Fatalf("resource refused the module's request: %d %s", res.StatusCode, res.Header.Get("Signature-Error"))
+	}
+	res, _ := w.resource.Client().Post(mcp, "application/json", bytes.NewReader(payload))
 	hdrs := map[string]string{}
 	for k := range res.Header {
 		hdrs[k] = res.Header.Get(k)
 	}
-	if _, ch := call("POST", "/v1/identities/hermes/aauth/challenge", string(tok),
-		map[string]any{"method": "POST", "url": rs.URL + "/mcp", "status": res.StatusCode, "headers": hdrs}); ch["action"] != "retry" {
+	if _, ch := w.call("POST", "/v1/identities/agent/aauth/challenge", agentTok,
+		map[string]any{"method": "POST", "url": mcp, "status": res.StatusCode, "headers": hdrs}); ch["action"] != "retry" {
 		t.Fatalf("challenge for an unsigned request: %v", ch)
 	}
-
-	// The admin token reads identity details, with the token's expiry.
-	code, info := call("GET", "/v1/identities/hermes", "admin-secret", nil)
-	if code != 200 || info["aauth"].(map[string]any)["token_expires_at"] == nil {
+	if code, info := w.call("GET", "/v1/identities/agent", "admin-secret", nil); code != 200 || info["aauth"].(map[string]any)["token_expires_at"] == nil {
 		t.Fatalf("identity info: %d %v", code, info)
 	}
-	if !strings.Contains(cmd("status", "hermes"), "aauth:hermes@") {
-		t.Fatal("status does not show the agent")
+	if code, _ := w.call("GET", "/v1/identities/agent/keys", agentTok, nil); code != 403 {
+		t.Fatalf("an aauth-only client listed keys: %d", code)
 	}
 
-	// Revoking the client ends its access at once (the daemon reloads clients.json).
-	cmd("revoke", "hermes", "--client", "test")
-	if code, _ := call("POST", "/v1/identities/hermes/aauth/sign-request", string(tok), signReq); code != 401 {
+	// --- AAuth from a client library, through the core alone ----------------------------------------
+	_, keys := w.call("GET", "/v1/identities/agent/keys", libTok, nil)
+	var durable jose.JWK
+	for _, k := range keys["keys"].([]any) {
+		km := k.(map[string]any)
+		if km["purpose"] == "aauth-durable" {
+			durable, _ = jose.JWKFrom(km["public_jwk"])
+			if km["alg"] != alg {
+				t.Fatalf("durable key alg %v, want %s", km["alg"], alg)
+			}
+		}
+	}
+	code, eph := w.call("POST", "/v1/identities/agent/keys", libTok, map[string]any{"purpose": "aauth-ephemeral"})
+	if code != 200 {
+		t.Fatalf("create memory key: %d %v", code, eph)
+	}
+	ephJWK, _ := jose.JWKFrom(eph["public_jwk"])
+	now := time.Now().Unix()
+	namingClaims := func(j jose.JWK) map[string]any {
+		return map[string]any{"iss": durable.JKTURN(), "iat": now, "exp": now + 300,
+			"cnf": map[string]any{"jwk": j.AsMap()}, "jti": fmt.Sprintf("jti-%d-%s", now, j.Thumbprint()[:8])}
+	}
+	foreign := mustForeignJWK(t)
+	if code, out := w.call("POST", "/v1/identities/agent/keys/aauth-durable/sign/jws", libTok,
+		map[string]any{"header": map[string]any{"typ": "jkt-s256+jwt"}, "claims": namingClaims(foreign)}); code != 403 {
+		t.Fatalf("the durable key named a foreign key: %d %v", code, out)
+	}
+	code, nj := w.call("POST", "/v1/identities/agent/keys/aauth-durable/sign/jws", libTok,
+		map[string]any{"header": map[string]any{"typ": "jkt-s256+jwt"}, "claims": namingClaims(ephJWK)})
+	if code != 200 {
+		t.Fatalf("naming JWT: %d %v", code, nj)
+	}
+	refreshURL := w.provider.URL + "/ap/refresh"
+	ephName := eph["name"].(string)
+	code, rs := w.call("POST", "/v1/identities/agent/keys/"+ephName+"/sign/http-message", libTok, map[string]any{
+		"method": "POST", "url": refreshURL, "headers": jsonCT, "body": []byte("{}"),
+		"signature_key": map[string]any{"scheme": "jkt-jwt", "jwt": nj["jws"]}})
+	if code != 200 {
+		t.Fatalf("sign the refresh: %d %v", code, rs)
+	}
+	res = send(t, http.DefaultClient, "POST", refreshURL, []byte("{}"), jsonCT, rs["headers"].(map[string]any))
+	var tr struct {
+		AgentToken string `json:"agent_token"`
+	}
+	json.NewDecoder(res.Body).Decode(&tr)
+	if res.StatusCode != 200 || tr.AgentToken == "" {
+		t.Fatalf("the provider refused the library's refresh: %d", res.StatusCode)
+	}
+	code, rq := w.call("POST", "/v1/identities/agent/keys/"+ephName+"/sign/http-message", libTok, map[string]any{
+		"method": "POST", "url": mcp, "headers": jsonCT, "body": payload,
+		"signature_key": map[string]any{"scheme": "jwt", "jwt": tr.AgentToken}})
+	if code != 200 {
+		t.Fatalf("sign with the library's token: %d %v", code, rq)
+	}
+	if res := send(t, w.resource.Client(), "POST", mcp, payload, jsonCT, rq["headers"].(map[string]any)); res.StatusCode != 200 {
+		t.Fatalf("resource refused the library's request: %d %s", res.StatusCode, res.Header.Get("Signature-Error"))
+	}
+
+	// --- OAuth client assertions and DPoP proofs through the core ------------------------------------
+	w.cmd("key", "create", "agent", "gh", "--purpose", "oauth-client", "--client-id", "agent-1", "--audience", "https://as.example/token")
+	w.cmd("key", "create", "agent", "dp", "--purpose", "dpop", "--origin", "https://api.example")
+	assertion := func(aud string) map[string]any {
+		return map[string]any{"claims": map[string]any{"iss": "agent-1", "sub": "agent-1", "aud": aud,
+			"iat": now, "exp": now + 120, "jti": fmt.Sprintf("a-%d-%s", now, aud[8:12])}}
+	}
+	code, as := w.call("POST", "/v1/identities/agent/keys/gh/sign/jws", libTok, assertion("https://as.example/token"))
+	if code != 200 {
+		t.Fatalf("client assertion: %d %v", code, as)
+	}
+	ghJWK := publicOf(t, keys, w, libTok, "gh")
+	pub, _ := ghJWK.PublicKey()
+	if h, c, err := jose.Verify(as["jws"].(string), pub); err != nil || c["aud"] != "https://as.example/token" || h["kid"] != ghJWK.Thumbprint() {
+		t.Fatalf("assertion does not verify: %v %v %v", h, c, err)
+	}
+	if code, _ := w.call("POST", "/v1/identities/agent/keys/gh/sign/jws", libTok, assertion("https://evil.example/token")); code != 403 {
+		t.Fatalf("assertion for a foreign audience: %d", code)
+	}
+	proof := func(htu string) map[string]any {
+		return map[string]any{"header": map[string]any{"typ": "dpop+jwt"},
+			"claims": map[string]any{"htm": "GET", "htu": htu, "iat": now, "jti": "p-" + htu[8:16] + "-0001"}}
+	}
+	if code, out := w.call("POST", "/v1/identities/agent/keys/dp/sign/jws", libTok, proof("https://api.example/v1/x")); code != 200 {
+		t.Fatalf("DPoP proof: %d %v", code, out)
+	}
+	if code, _ := w.call("POST", "/v1/identities/agent/keys/dp/sign/jws", libTok, proof("https://evil.example/v1/x")); code != 403 {
+		t.Fatalf("DPoP proof for a foreign origin: %d", code)
+	}
+	if code, _ := w.call("POST", "/v1/identities/agent/keys/gh/sign/http-message", libTok,
+		map[string]any{"method": "GET", "url": mcp, "signature_key": map[string]any{"scheme": "hwk"}}); code != 403 {
+		t.Fatalf("an oauth-client key signed an HTTP message: %d", code)
+	}
+
+	// --- status, revoke, retire ----------------------------------------------------------------------
+	if !strings.Contains(w.cmd("status", "agent"), "aauth:agent@") {
+		t.Fatal("status does not show the agent")
+	}
+	w.cmd("revoke", "agent", "--client", "agent")
+	if code, _ := w.call("POST", "/v1/identities/agent/aauth/sign-request", agentTok, signReq); code != 401 {
 		t.Fatalf("revoked client still signs: %d", code)
 	}
-	cmd("retire", "hermes", "--yes")
-	if _, err := os.Stat(filepath.Join(paths.Identities(home), "hermes")); !os.IsNotExist(err) {
+	w.cmd("retire", "agent", "--yes")
+	if _, err := os.Stat(filepath.Join(paths.Identities(w.home), "agent")); !os.IsNotExist(err) {
 		t.Fatal("retire left the identity folder")
 	}
 }
 
-func (r *testRegistrar) AuthorizeSubagent(context.Context, *agentprovider.SubagentRequest) (*agentprovider.SubagentGrant, error) {
-	return nil, errors.New("no sub-agents")
+func publicOf(t *testing.T, _ map[string]any, w *world, token, name string) jose.JWK {
+	_, keys := w.call("GET", "/v1/identities/agent/keys", token, nil)
+	for _, k := range keys["keys"].([]any) {
+		km := k.(map[string]any)
+		if km["name"] == name {
+			j, err := jose.JWKFrom(km["public_jwk"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			return j
+		}
+	}
+	t.Fatalf("no key %s", name)
+	return jose.JWK{}
+}
+
+func mustForeignJWK(t *testing.T) jose.JWK {
+	k, _ := aauthgo.GenerateKey(aauthgo.AlgEd25519)
+	j, err := jose.PublicJWK(k.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
 }

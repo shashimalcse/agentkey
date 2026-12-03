@@ -14,7 +14,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -23,7 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	aauth "github.com/aauth-dev/aauth-go"
+	"github.com/shashimalcse/agentkey/internal/jose"
 	"go.step.sm/crypto/kms/apiv1"
 	"go.step.sm/crypto/kms/softkms"
 )
@@ -49,24 +48,26 @@ type Created struct {
 	PublicJWK map[string]any
 }
 
-// CreateFile writes a new key to dir/<name>.pem (0600) and returns it. It never overwrites.
-func CreateFile(dir, name, alg string) (*Created, error) {
-	var priv crypto.Signer
+// Generate makes a key in memory (Ed25519 or ES256).
+func Generate(alg string) (crypto.Signer, error) {
 	switch alg {
 	case AlgEd25519, "":
 		_, k, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			return nil, err
-		}
-		priv, alg = k, AlgEd25519
+		return k, err
 	case AlgES256:
-		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			return nil, err
-		}
-		priv = k
-	default:
-		return nil, fmt.Errorf("unsupported algorithm %q", alg)
+		return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	}
+	return nil, fmt.Errorf("unsupported algorithm %q", alg)
+}
+
+// CreateFile writes a new key to dir/<name>.pem (0600) and returns it. It never overwrites.
+func CreateFile(dir, name, alg string) (*Created, error) {
+	if alg == "" {
+		alg = AlgEd25519
+	}
+	priv, err := Generate(alg)
+	if err != nil {
+		return nil, err
 	}
 	path := filepath.Join(dir, name+".pem")
 	if err := writeKey(path, priv); err != nil {
@@ -136,28 +137,13 @@ func FileURI(path string) string {
 	return "softkms:path=" + url.PathEscape(abs)
 }
 
-// PublicJWK is a public key's JWK with its fully specified alg.
+// PublicJWK is a public key's JWK (with its fully specified alg) as a map, for identity.toml.
 func PublicJWK(pub crypto.PublicKey) (map[string]any, error) {
-	j, err := aauth.NewJWK(pub)
+	j, err := jose.PublicJWK(pub)
 	if err != nil {
 		return nil, err
 	}
-	data, err := json.Marshal(j)
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]any
-	return m, json.Unmarshal(data, &m)
-}
-
-// JWK turns a stored public JWK back into aauth-go's type.
-func JWK(m map[string]any) (aauth.JWK, error) {
-	var j aauth.JWK
-	data, err := json.Marshal(m)
-	if err != nil {
-		return j, err
-	}
-	return j, json.Unmarshal(data, &j)
+	return j.AsMap(), nil
 }
 
 func created(uri, alg string, s crypto.Signer) (*Created, error) {
