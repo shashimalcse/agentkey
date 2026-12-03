@@ -67,7 +67,7 @@ The helper is found at `$AGENTKEY_SE`, next to the `agentkey` binary, or on `PAT
 |---|---|---|
 | `aauth-durable` | JWS | A naming JWT (`typ: jkt-s256+jwt`) whose `cnf.jwk` is an `aauth-ephemeral` key the identity holds **inside agentkey**, `iss` is this key's `urn:jkt:sha-256:` URI, lifetime ≤ 10 min, a `jti` |
 | | HTTP message | `POST` to the identity's provider token endpoint, `Signature-Key: hwk` (enrollment) |
-| `aauth-ephemeral` | HTTP message | A request to one of the identity's servers with a token whose `cnf.jwk` is this key (`jwt`), or the provider refresh with a naming JWT for this key (`jkt-jwt`). Lives in memory only |
+| `aauth-ephemeral` | HTTP message | A request to one of the identity's servers with the identity's own agent token (`iss` its provider, `sub` its agent, `cnf.jwk` this key) (`jwt`), or the provider refresh with a naming JWT for this key (`jkt-jwt`). Lives in memory only |
 | `oauth-client` | JWS | `typ` `client-authentication+jwt`, `iss = sub =` the configured `client_id`, `aud` one of the key's issuers as its sole value (RFC 10070), `exp` within the maximum lifetime (default 5 min), a `jti` |
 | `dpop` | JWS | `typ: dpop+jwt`, header `jwk` = this key, `htu` under an allowed origin with no query or fragment, `iat` now, a `jti` |
 | `raw` | Both | Anything. Only for keys created as `raw`; the CLI warns |
@@ -202,8 +202,8 @@ revocation and `retire`. A `rekey` test
 moves an enrolled identity to a new key and signs again with the same client token.
 
 * **Formal models:** [Tamarin](https://tamarin-prover.com) models of what agentkey promises, in
-  [formal/](formal/README.md) (`formal/run.sh`). So far `private_key_jwt`, including the audience
-  injection attack and the issuer-only fix.
+  [formal/](formal/README.md) (`formal/run.sh`): `private_key_jwt` (the audience injection attack
+  and the issuer-only fix) and AAuth (enrollment, refresh, signed requests).
 
 These test-only imports aren't compiled into the binary.
 

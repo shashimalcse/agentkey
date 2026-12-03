@@ -24,3 +24,7 @@ for allow in "" ALLOWLIST_ISSUER; do
     done
   done
 done
+
+for flags in "" TOKEN_ISSUER WEAK_NAMING WEAK_SERVERS; do
+  run aauth.spthy $flags
+done

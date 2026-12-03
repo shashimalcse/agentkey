@@ -1,0 +1,277 @@
+theory AAuthAgentKey
+begin
+
+/*
+ * AAuth (draft-hardt-oauth-aauth-protocol-11, draft-hardt-aauth-bootstrap-02) with the agent's
+ * keys in agentkey, and agentkey's aauth-durable and aauth-ephemeral policies.
+ *
+ *   - Enrollment: the durable key signs POST <provider>/token with hwk; the provider gives the
+ *     key an agent identifier (and a token bound to the durable key).
+ *   - Refresh: agentkey makes an ephemeral key; the durable key signs a naming JWT for it
+ *     (iss = the durable key, cnf = the ephemeral key); the ephemeral key signs POST
+ *     <provider>/refresh with jkt-jwt; the provider returns an agent token bound to it.
+ *   - Requests: the ephemeral key signs with jwt, presenting the agent token. A resource checks
+ *     the token with its issuer's key (any provider: AAuth resources may trust many) and the
+ *     request with the token's cnf key. The signature covers @authority and @path.
+ *
+ * An HTTP message signature is modelled as a signature over
+ * <'http', method, authority, path, Signature-Key, body>; a JWT as <claims, signature>.
+ *
+ * The attacker owns the network, may run providers and resources, may be on the identity's list
+ * of servers, and may take over the agent: it then calls agentkey with the agent's client token
+ * and gets exactly what the policies allow (Oracle_* rules, which mirror internal/policy).
+ *
+ * Flags (tamarin-prover --defines=FLAG):
+ *   TOKEN_ISSUER  the ephemeral key's jwt requests also require the token's iss and sub to be the
+ *                 identity's provider and agent identifier (the fix this model motivates).
+ *                 Without it, as in agentkey 0.5.0: only the token's cnf is checked.
+ *   WEAK_NAMING   mutation: the durable key names any key, not only ones agentkey holds.
+ *   WEAK_SERVERS  mutation: the ephemeral key signs for any server, not only the identity's.
+ * The mutations remove a policy check to show the lemmas depend on it.
+ *
+ * Not modelled: time (exp, iat, created, token refresh margins), replay within a signature's
+ * validity window, resource and auth tokens (the three-party flow), body digests.
+ */
+
+builtins: signing
+
+/* ---------------------------------------------------------------- providers and resources */
+
+// Each name has one role (restriction one_role).
+rule Provider_Honest:
+    [ Fr(~sk) ]
+  --[ Role($P), HonestProvider($P) ]->
+    [ !HonestProv($P), !ProviderSK($P, ~sk), !ProviderPK($P, pk(~sk)), Out(pk(~sk)) ]
+
+rule Provider_Dishonest:
+    [ Fr(~sk) ]
+  --[ Role($P) ]->
+    [ !ProviderPK($P, pk(~sk)), Out(~sk) ]
+
+rule Resource_Honest:
+    [ ]
+  --[ Role($R) ]->
+    [ !HonestResource($R) ]
+
+/* ---------------------------------------------------------------- the identity in agentkey */
+
+// An identity with a durable key, enrolled with an honest provider of the person's choosing.
+rule Identity_Create:
+    [ !HonestProv(P), Fr(~d) ]
+  --[ IdentityCreated($I, P, pk(~d)), OnceIdentity($I) ]->
+    [ !Identity($I, ~d, P), Out(pk(~d)) ]
+
+// The person lists the identity's AAuth servers (any server: honest or the attacker's).
+rule Identity_Server:
+    [ !Identity(I, d, P) ]
+  --[ ServerOf(I, $R) ]->
+    [ !ServerList(I, $R) ]
+
+/* ---------------------------------------------------------------- the honest AAuth module */
+
+rule Agent_Enroll:
+    let m = <'http', 'POST', P, 'token', <'hwk', pk(d)>, 'enroll'> in
+    [ !Identity(I, d, P) ]
+  -->
+    [ Out(<m, sign(m, d)>) ]
+
+// The agent identifier comes back over TLS from the provider.
+rule Agent_Learn_ID:
+    [ !Identity(I, d, P), !EnrolledAt(P, aid, pk(d)) ]
+  --[ AgentID(I, aid) ]->
+    [ !Agent(I, aid) ]
+
+rule Agent_Refresh:
+    let n  = <'naming', pk(d), pk(~e)>
+        m  = <'http', 'POST', P, 'refresh', <'jkt-jwt', <n, sign(n, d)>>, 'refresh'> in
+    [ !Identity(I, d, P), !Agent(I, aid), Fr(~e) ]
+  --[ NewEph(I, ~e) ]->
+    [ !Eph(I, ~e), Out(pk(~e)), Out(<m, sign(m, ~e)>) ]
+
+// The token comes back over TLS from the provider (modelled: it carries the provider's signature);
+// the module checks that its cnf is the new ephemeral key.
+rule Agent_Token:
+    let tb = <'agent-token', P, aid, pk(e)> in
+    [ !Identity(I, d, P), !Agent(I, aid), !Eph(I, e), !ProviderPK(P, pkP), In(<tb, ts>) ]
+  --[ Eq(verify(ts, tb, pkP), true) ]->
+    [ !Token(I, e, <tb, ts>) ]
+
+rule Agent_Request:
+    let m = <'http', 'GET', R, ~path, <'jwt', tok>, 'request'> in
+    [ !Token(I, e, tok), !ServerList(I, R), Fr(~path) ]
+  --[ Intend(I, R, ~path) ]->
+    [ Out(<m, sign(m, e)>) ]
+
+/* ---------------------------------------------------------------- the provider */
+
+rule Provider_Enroll:
+    let m  = <'http', 'POST', P, 'token', <'hwk', dpk>, body>
+        tb = <'agent-token', P, ~aid, dpk> in
+    [ !HonestProv(P), !ProviderSK(P, sk), In(<m, s>), Fr(~aid) ]
+  --[ Eq(verify(s, m, dpk), true), Enrolled(P, ~aid, dpk), TokenIssued(P, ~aid, dpk) ]->
+    [ !EnrolledAt(P, ~aid, dpk), Out(~aid), Out(<tb, sign(tb, sk)>) ]
+
+rule Provider_Refresh:
+    let n  = <'naming', dpk, epk>
+        m  = <'http', 'POST', P, 'refresh', <'jkt-jwt', <n, ns>>, body>
+        tb = <'agent-token', P, aid, epk> in
+    [ !HonestProv(P), !ProviderSK(P, sk), !EnrolledAt(P, aid, dpk), In(<m, s>) ]
+  --[ Eq(verify(ns, n, dpk), true), Eq(verify(s, m, epk), true), TokenIssued(P, aid, epk) ]->
+    [ Out(<tb, sign(tb, sk)>) ]
+
+/* ---------------------------------------------------------------- honest resources */
+
+rule Resource_Accept_JWT:
+    let tb = <'agent-token', P, aid, epk>
+        m  = <'http', meth, R, path, <'jwt', <tb, ts>>, body> in
+    [ !HonestResource(R), !ProviderPK(P, pkP), In(<m, s>) ]
+  --[ Eq(verify(ts, tb, pkP), true), Eq(verify(s, m, epk), true), ResAccept(R, P, aid, epk, path) ]->
+    [ ]
+
+// Pseudonymous requests (hwk), which AAuth resources may also accept.
+rule Resource_Accept_HWK:
+    let m = <'http', meth, R, path, <'hwk', k>, body> in
+    [ !HonestResource(R), In(<m, s>) ]
+  --[ Eq(verify(s, m, k), true), ResAcceptHWK(R, k, path) ]->
+    [ ]
+
+/* ---------------------------------------------------------------- takeover: agentkey's policies */
+
+rule Takeover:
+    [ !Identity(I, d, P) ]
+  --[ Takeover(I) ]->
+    [ !Oracle(I) ]
+
+// The caller may create ephemeral keys (memory store); agentkey generates them.
+rule Oracle_NewEph:
+    [ !Oracle(I), Fr(~e) ]
+  --[ NewEph(I, ~e) ]->
+    [ !Eph(I, ~e), Out(pk(~e)) ]
+
+// aauth-durable, JWS: naming JWTs, iss = this key, cnf = an aauth-ephemeral key the identity holds.
+#ifdef WEAK_NAMING
+rule Oracle_Naming:
+    let n = <'naming', pk(d), epk> in
+    [ !Oracle(I), !Identity(I, d, P), In(epk) ]
+  -->
+    [ Out(<n, sign(n, d)>) ]
+#else
+rule Oracle_Naming:
+    let n = <'naming', pk(d), pk(e)> in
+    [ !Oracle(I), !Identity(I, d, P), !Eph(I, e) ]
+  -->
+    [ Out(<n, sign(n, d)>) ]
+#endif
+
+// aauth-durable, HTTP: hwk, POST to the provider's token endpoint, any body.
+rule Oracle_Enroll:
+    let m = <'http', 'POST', P, 'token', <'hwk', pk(d)>, body> in
+    [ !Oracle(I), !Identity(I, d, P), In(body) ]
+  -->
+    [ Out(<m, sign(m, d)>) ]
+
+// aauth-ephemeral, HTTP jwt: a request with a token whose cnf is this key. The policy's other
+// checks (which server; which token issuer and subject) are restrictions on OracleRequest below,
+// so that flags can switch them.
+rule Oracle_Request:
+    let tok = <<'agent-token', Pt, aidt, pk(e)>, ts>
+        m   = <'http', meth, R, path, <'jwt', tok>, body> in
+    [ !Oracle(I), !Eph(I, e), In(<R, meth, path, body, Pt, aidt, ts>) ]
+  --[ OracleRequest(I, R, Pt, aidt) ]->
+    [ Out(<m, sign(m, e)>) ]
+
+// aauth-ephemeral, HTTP jkt-jwt: POST to the provider's refresh endpoint, with a naming JWT
+// whose cnf is this key.
+rule Oracle_Refresh:
+    let n = <'naming', dpk, pk(e)>
+        m = <'http', 'POST', P, 'refresh', <'jkt-jwt', <n, ns>>, body> in
+    [ !Oracle(I), !Identity(I, d, P), !Eph(I, e), In(<dpk, ns, body>) ]
+  -->
+    [ Out(<m, sign(m, e)>) ]
+
+// The durable key leaks (not possible in the Secure Enclave; here to show the lemmas' limits).
+rule Reveal_Durable:
+    [ !Identity(I, d, P) ]
+  --[ RevealDurable(I) ]->
+    [ Out(d) ]
+
+/* ---------------------------------------------------------------- restrictions */
+
+restriction equality:
+  "All x y #i. Eq(x, y)@i ==> x = y"
+
+restriction one_role:
+  "All X #i #j. Role(X)@i & Role(X)@j ==> #i = #j"
+
+restriction one_identity:
+  "All I #i #j. OnceIdentity(I)@i & OnceIdentity(I)@j ==> #i = #j"
+
+// The ephemeral key signs jwt requests only to the identity's servers (policy.ServerAllowed).
+#ifdef WEAK_SERVERS
+#else
+restriction policy_servers:
+  "All I R Pt aidt #i. OracleRequest(I, R, Pt, aidt)@i ==> (Ex #s. ServerOf(I, R)@s & #s < #i)"
+#endif
+
+// The fix: the token's iss and sub are the identity's provider and agent identifier.
+#ifdef TOKEN_ISSUER
+restriction policy_token_issuer:
+  "All I R Pt aidt #i. OracleRequest(I, R, Pt, aidt)@i ==>
+     (Ex dpk #c. IdentityCreated(I, Pt, dpk)@c) & (Ex #a. AgentID(I, aidt)@a & #a < #i)"
+#endif
+
+/* ---------------------------------------------------------------- lemmas */
+
+// Sanity: an honest agent's request is accepted by an honest resource.
+lemma executable:
+  exists-trace
+  "Ex I R path P aid epk #i #t. ResAccept(R, P, aid, epk, path)@i & Intend(I, R, path)@t
+     & not (Ex #o. Takeover(I)@o) & not (Ex #r. RevealDurable(I)@r)"
+
+// Sanity: a taken-over agent gets requests accepted that the agent never made.
+lemma takeover_executable:
+  exists-trace
+  "Ex I R path P aid dpk epk #i #j #c #o. ResAccept(R, P, aid, epk, path)@i & Enrolled(P, aid, dpk)@j
+     & IdentityCreated(I, P, dpk)@c & Takeover(I)@o
+     & not (Ex #t. Intend(I, R, path)@t) & not (Ex #r. RevealDurable(I)@r)"
+
+// G4: every agent token for the identity's agent is bound to a key agentkey made for it (its
+// durable key or one of its ephemeral keys), which the attacker never learns. A taken-over agent
+// can't get a token bound to a key it controls.
+lemma tokens_bound_to_agentkey_keys:
+  "All P aid epk dpk I #i #j #c. TokenIssued(P, aid, epk)@i & Enrolled(P, aid, dpk)@j
+       & IdentityCreated(I, P, dpk)@c ==>
+       (epk = dpk)
+     | (Ex e #n. NewEph(I, e)@n & epk = pk(e) & not (Ex #k. K(e)@k))
+     | (Ex #r. RevealDurable(I)@r)"
+
+// G4: the durable key is never accepted by a resource, with hwk or with a token.
+lemma durable_not_at_resources:
+  "(All R k path I P #i #c. ResAcceptHWK(R, k, path)@i & IdentityCreated(I, P, k)@c ==>
+       (Ex #r. RevealDurable(I)@r))
+ & (All R P aid k path I Pi #i #c. ResAccept(R, P, aid, k, path)@i & IdentityCreated(I, Pi, k)@c ==>
+       (Ex #r. RevealDurable(I)@r))"
+
+// G4: requests as the identity's agent are accepted only by the identity's servers, even after
+// takeover ...
+lemma servers_only:
+  "All R P aid epk path dpk I #i #j #c. ResAccept(R, P, aid, epk, path)@i & Enrolled(P, aid, dpk)@j
+       & IdentityCreated(I, P, dpk)@c ==>
+       (Ex #s. ServerOf(I, R)@s) | (Ex #r. RevealDurable(I)@r)"
+
+// ... and, without takeover, only requests the agent made for that resource (a malicious server
+// on the list can't use what it receives elsewhere).
+lemma agent_authentication:
+  "All R P aid epk path dpk I #i #j #c. ResAccept(R, P, aid, epk, path)@i & Enrolled(P, aid, dpk)@j
+       & IdentityCreated(I, P, dpk)@c ==>
+       (Ex #t. Intend(I, R, path)@t & #t < #i)
+     | (Ex #o. Takeover(I)@o) | (Ex #r. RevealDurable(I)@r)"
+
+// G4: agentkey's ephemeral keys sign only as the identity's own agent: a resource never accepts
+// one of them under another agent identifier or another provider's token.
+lemma own_identity_only:
+  "All R P aid e path I #i #n. ResAccept(R, P, aid, pk(e), path)@i & NewEph(I, e)@n ==>
+       (Ex dpk #j #c. Enrolled(P, aid, dpk)@j & IdentityCreated(I, P, dpk)@c)
+     | (Ex #r. RevealDurable(I)@r)"
+
+end

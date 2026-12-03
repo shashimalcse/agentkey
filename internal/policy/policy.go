@@ -4,8 +4,9 @@
 //
 //	aauth-durable    jws: naming JWTs for an aauth-ephemeral key this identity holds, ≤ 10 min
 //	                 http-message: hwk enrollment to the identity's provider token endpoint
-//	aauth-ephemeral  http-message: requests to the identity's servers with a token bound to this
-//	                 key (jwt), or the provider refresh with a naming JWT for this key (jkt-jwt)
+//	aauth-ephemeral  http-message: requests to the identity's servers with the identity's own agent
+//	                 token (iss = its provider, sub = its agent) bound to this key (jwt), or the
+//	                 provider refresh with a naming JWT for this key (jkt-jwt)
 //	oauth-client     jws: client assertions with the configured client_id, an allowed aud, a
 //	                 short exp and a jti
 //	dpop             jws: dpop+jwt proofs with this key's jwk and an allowed htu origin
@@ -169,10 +170,7 @@ func ephemeralRequest(s Signing, h HTTP) error {
 		if !ServerAllowed(s.Identity, h.Message.URL) {
 			return refuse("%s is not one of identity %s's AAuth servers", h.Message.URL, s.Identity.Name)
 		}
-		if err := boundTo(h.JWT, s.JWK); err != nil {
-			return err
-		}
-		return nil
+		return agentToken(s, h.JWT)
 	case httpsig.SchemeJKTJWT:
 		if !strings.EqualFold(h.Message.Method, "POST") || !sameURL(h.Message.URL, a.RefreshURL()) {
 			return refuse("jkt-jwt requests go only to POST %s", a.RefreshURL())
@@ -191,17 +189,30 @@ func ephemeralRequest(s Signing, h HTTP) error {
 	return refuse("an ephemeral key signs with jwt or jkt-jwt, not %q", h.Scheme)
 }
 
-// boundTo checks that a token's cnf.jwk is key (the token is the provider's; resources verify
-// its signature).
-func boundTo(token string, key jose.JWK) error {
+// agentToken checks that a token presented with the ephemeral key is the identity's own agent
+// token: bound to this key (cnf.jwk), issued by its provider (iss), for its agent (sub). The
+// signature is the provider's to make and the resource's to verify; checking iss and sub here
+// stops a taken-over caller from presenting a token from another provider, which names the same
+// key under another agent identifier (formal/aauth.spthy, lemma own_identity_only).
+func agentToken(s Signing, token string) error {
 	_, claims, _, _, err := jose.Parse(token)
 	if err != nil {
 		return refuse("the agent token does not parse")
 	}
 	cnf, _ := claims["cnf"].(map[string]any)
 	j, err := jose.JWKFrom(cnf["jwk"])
-	if err != nil || !j.Same(key) {
+	if err != nil || !j.Same(s.JWK) {
 		return refuse("the token is not bound to this key (cnf.jwk)")
+	}
+	a := s.Identity.AAuth
+	if a.Agent == "" {
+		return refuse("identity %s has no agent identifier (not enrolled)", s.Identity.Name)
+	}
+	if iss, _ := claims["iss"].(string); strings.TrimSuffix(iss, "/") != strings.TrimSuffix(a.Provider, "/") {
+		return refuse("the token's iss %q is not identity %s's provider %s", iss, s.Identity.Name, a.Provider)
+	}
+	if sub, _ := claims["sub"].(string); sub != a.Agent {
+		return refuse("the token's sub %q is not identity %s's agent %s", sub, s.Identity.Name, a.Agent)
 	}
 	return nil
 }

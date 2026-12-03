@@ -23,9 +23,14 @@ func newJWK(t *testing.T) jose.JWK {
 	return j
 }
 
+// token is an agent token from the fixture's provider for its agent, bound to cnf.
 func token(t *testing.T, cnf jose.JWK) string {
+	return tokenFrom(t, cnf, "https://ap.example", "aauth:agent@ap.example")
+}
+
+func tokenFrom(t *testing.T, cnf jose.JWK, iss, sub string) string {
 	_, k, _ := ed25519.GenerateKey(rand.Reader)
-	tok, err := jose.Sign(k, map[string]any{}, map[string]any{"cnf": map[string]any{"jwk": cnf.AsMap()}})
+	tok, err := jose.Sign(k, map[string]any{}, map[string]any{"iss": iss, "sub": sub, "cnf": map[string]any{"jwk": cnf.AsMap()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,6 +132,14 @@ func TestEphemeralKeyHTTP(t *testing.T) {
 	refused(t, HTTPMessage(s, HTTP{Message: httpsig.Message{Method: "POST", URL: "https://evil.example/mcp"},
 		Scheme: httpsig.SchemeJWT, JWT: token(t, f.eph)}), "not one of identity agent's AAuth servers")
 	refused(t, HTTPMessage(s, HTTP{Message: msg, Scheme: httpsig.SchemeJWT, JWT: token(t, newJWK(t))}), "not bound to this key")
+	// Another provider's token naming this key, under another agent (formal/aauth.spthy).
+	refused(t, HTTPMessage(s, HTTP{Message: msg, Scheme: httpsig.SchemeJWT,
+		JWT: tokenFrom(t, f.eph, "https://evil.example", "aauth:x@evil.example")}), "is not identity agent's provider")
+	refused(t, HTTPMessage(s, HTTP{Message: msg, Scheme: httpsig.SchemeJWT,
+		JWT: tokenFrom(t, f.eph, "https://ap.example", "aauth:other@ap.example")}), "is not identity agent's agent")
+	if err := HTTPMessage(s, HTTP{Message: msg, Scheme: httpsig.SchemeJWT, JWT: tokenFrom(t, f.eph, "https://ap.example/", "aauth:agent@ap.example")}); err != nil {
+		t.Fatalf("a trailing slash on iss: %v", err)
+	}
 
 	refresh := httpsig.Message{Method: "POST", URL: "https://ap.example/ap/refresh"}
 	_, durableKey, _ := ed25519.GenerateKey(rand.Reader)

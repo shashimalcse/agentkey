@@ -24,7 +24,7 @@ returns an attack trace.
 | G1 | Bounded signing | A caller with a client token gets only signatures the policy of the key's purpose allows. |
 | G2 | OAuth client authentication | An honest authorization server accepts an assertion for client C only if C's agent made it for that server, unless the agent was taken over. Each assertion is accepted once. |
 | G3 | OAuth under takeover | With the agent taken over, assertions are accepted only by servers the key is registered with, and are never forged. |
-| G4 | AAuth | A taken-over agent can't get an agent token bound to a key it controls, can't use the durable key on resources, and signs only for the identity's own servers. |
+| G4 | AAuth | A taken-over agent can't get an agent token bound to a key it controls, can't use the durable key on resources, signs only for the identity's own servers, and only as the identity's own agent. |
 | G5 | No cross-protocol use | A signature made under one purpose is never accepted by a verifier of another protocol. |
 | G6 | Revocation | After `revoke` or `retire`, a client token gets no new signatures. |
 | G7 | Recovery | Once a taken-over agent is cleaned up, what the attacker obtained expires within a known time (60 s for assertions, 10 min for naming JWTs). |
@@ -37,7 +37,7 @@ own state (rekey, refresh, reload under crashes and concurrency) are better suit
 | Model | Goals | Status |
 |---|---|---|
 | [`oauth_private_key_jwt.spthy`](oauth_private_key_jwt.spthy) | G1, G2, G3 | 16 variants proved, below |
-| AAuth (enrollment, refresh, signed requests, rekey) | G1, G4 | planned |
+| [`aauth.spthy`](aauth.spthy) | G1, G4 | 4 variants proved, below |
 | All purposes together | G5 | planned |
 
 ## Results: `private_key_jwt`
@@ -83,10 +83,46 @@ it's on the allowlist, so agentkey signs; M replays it at A, which accepts it as
   with `AS_STRICT`): the attacker publishes A's issuer instead of a token endpoint.
 * Not modelled: time (`exp`), `typ`, the token response.
 
+## Results: AAuth
+
+The model has an identity in agentkey with a durable key, enrolled with an honest provider; the
+honest AAuth module (enrollment, the two-key refresh, signed requests); honest providers and
+resources, and ones run by the attacker. Resources accept agent tokens from any provider, as AAuth
+allows. The identity's list of servers may include the attacker's. A takeover gets exactly what
+the `aauth-durable` and `aauth-ephemeral` policies allow.
+
+| Lemma | Statement | agentkey 0.5.0 | 0.6.0 |
+|---|---|---|---|
+| `tokens_bound_to_agentkey_keys` | Every agent token for the identity's agent is bound to a key agentkey made for it, which the attacker never learns | proved | proved |
+| `durable_not_at_resources` | No resource accepts the durable key, with `hwk` or with a token | proved | proved |
+| `servers_only` | Requests as the identity's agent are accepted only by its listed servers, even after takeover | proved | proved |
+| `agent_authentication` | Without takeover, a resource accepts only requests the agent made for it; a malicious server on the list can't use what it receives elsewhere | proved | proved |
+| `own_identity_only` | agentkey's ephemeral keys are accepted only as the identity's own agent | **attack** | proved |
+
+**The attack** on 0.5.0: after a takeover, the attacker runs its own provider and mints a token
+for an agent of its own whose `cnf` is one of agentkey's ephemeral keys (public keys are public).
+The ephemeral key's policy checked only the token's `cnf`, so agentkey signed requests to the
+identity's servers with it, and they were accepted as the attacker's agent, made with agentkey's
+key. It doesn't let the attacker act as the identity, but it breaks the rule that agentkey's keys
+speak only for the identity: a resource that ties anything to the key (a resource or auth token
+bound to it, a reputation) can be confused. **Fix (0.6.0, flag `TOKEN_ISSUER`):** the token's
+`iss` must be the identity's provider and its `sub` the identity's agent. A forged token with
+those claims fails at the resource, which checks the provider's signature.
+
+**Mutations.** Removing a policy check breaks the lemmas that rely on it, which shows the model
+depends on the checks rather than proving the lemmas some other way:
+
+* `WEAK_NAMING` (the durable key names any key): the attacker names its own key and gets a token
+  bound to it; `tokens_bound_to_agentkey_keys` and `servers_only` fail.
+* `WEAK_SERVERS` (the ephemeral key signs for any server): `servers_only` fails.
+
+Not modelled: time (token and naming JWT lifetimes, the `created` window), replay within a
+signature's window, `rekey`, and the three-party flow (resource and auth tokens).
+
 ## Running
 
 Tamarin 1.12 and Maude 3.5.1, from their GitHub releases (no Homebrew needed):
 
 ```bash
-./run.sh            # every variant of every model; prints a results table
+./run.sh            # every variant of every model (about a minute); one line per variant
 ```
