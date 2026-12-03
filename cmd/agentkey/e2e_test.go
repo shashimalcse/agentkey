@@ -69,6 +69,7 @@ func (r *testRegistrar) AuthorizeSubagent(context.Context, *agentprovider.Subage
 
 type world struct {
 	t        *testing.T
+	reg      *testRegistrar
 	home     string
 	provider *httptest.Server
 	resource *httptest.Server
@@ -88,8 +89,8 @@ func newWorld(t *testing.T) *world {
 	w.provider = httptest.NewServer(pmux)
 	t.Cleanup(w.provider.Close)
 	apKey, _ := aauthgo.GenerateKey(aauthgo.AlgEd25519)
-	ap, err := agentprovider.New(agentprovider.Config{Issuer: w.provider.URL, Key: apKey,
-		Registrar: &testRegistrar{code: "c0de", enrolled: map[string]string{}}})
+	w.reg = &testRegistrar{code: "c0de", enrolled: map[string]string{}}
+	ap, err := agentprovider.New(agentprovider.Config{Issuer: w.provider.URL, Key: apKey, Registrar: w.reg})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,16 +179,25 @@ func send(t *testing.T, client *http.Client, method, url string, body []byte, he
 var payload = []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami"}}`)
 var jsonCT = map[string]string{"Content-Type": "application/json"}
 
+// stores to test: files always; the real Secure Enclave with AGENTKEY_TEST_SE=1 (make test-se).
+func stores() []struct{ name, store, alg string } {
+	s := []struct{ name, store, alg string }{{"file-Ed25519", "file", "Ed25519"}, {"file-ES256", "file", "ES256"}}
+	if os.Getenv("AGENTKEY_TEST_SE") == "1" {
+		s = append(s, struct{ name, store, alg string }{"secure-enclave", "secure-enclave", "ES256"})
+	}
+	return s
+}
+
 func TestEndToEnd(t *testing.T) {
-	for _, alg := range []string{"Ed25519", "ES256"} {
-		t.Run(alg, func(t *testing.T) { endToEnd(t, alg) })
+	for _, c := range stores() {
+		t.Run(c.name, func(t *testing.T) { endToEnd(t, c.alg, c.store) })
 	}
 }
 
-func endToEnd(t *testing.T, alg string) {
+func endToEnd(t *testing.T, alg, store string) {
 	w := newWorld(t)
 	mcp := w.resource.URL + "/mcp"
-	if out := w.cmd("aauth", "enroll", "agent", "--provider", w.provider.URL, "--code", "c0de", "--alg", alg); !strings.Contains(out, "aauth:agent@") {
+	if out := w.cmd("aauth", "enroll", "agent", "--provider", w.provider.URL, "--code", "c0de", "--alg", alg, "--store", store); !strings.Contains(out, "aauth:agent@") {
 		t.Fatalf("enroll: %s", out)
 	}
 	var tmp bytes.Buffer
@@ -195,8 +205,8 @@ func endToEnd(t *testing.T, alg string) {
 		t.Fatal("a second enrollment of the same identity was allowed")
 	}
 	w.cmd("aauth", "servers", "agent", "add", mcp)
-	agentTok := w.grant("agent", "agent")             // scope aauth (default)
-	libTok := w.grant("agent", "lib", "keys")         // the core only
+	agentTok := w.grant("agent", "agent")     // scope aauth (default)
+	libTok := w.grant("agent", "lib", "keys") // the core only
 	signReq := map[string]any{"method": "POST", "url": mcp, "headers": jsonCT, "body": payload}
 
 	// --- the AAuth module --------------------------------------------------------------------------
@@ -295,8 +305,8 @@ func endToEnd(t *testing.T, alg string) {
 	}
 
 	// --- OAuth client assertions and DPoP proofs through the core ------------------------------------
-	w.cmd("key", "create", "agent", "gh", "--purpose", "oauth-client", "--client-id", "agent-1", "--audience", "https://as.example/token")
-	w.cmd("key", "create", "agent", "dp", "--purpose", "dpop", "--origin", "https://api.example")
+	w.cmd("key", "create", "agent", "gh", "--purpose", "oauth-client", "--client-id", "agent-1", "--audience", "https://as.example/token", "--store", store)
+	w.cmd("key", "create", "agent", "dp", "--purpose", "dpop", "--origin", "https://api.example", "--store", store)
 	assertion := func(aud string) map[string]any {
 		return map[string]any{"claims": map[string]any{"iss": "agent-1", "sub": "agent-1", "aud": aud,
 			"iat": now, "exp": now + 120, "jti": fmt.Sprintf("a-%d-%s", now, aud[8:12])}}
@@ -365,4 +375,66 @@ func mustForeignJWK(t *testing.T) jose.JWK {
 		t.Fatal(err)
 	}
 	return j
+}
+
+// TestRekey moves an enrolled identity to a new durable key (the Secure Enclave with
+// AGENTKEY_TEST_SE=1, else a file ES256 key): same agent, same clients, old key deleted.
+func TestRekey(t *testing.T) {
+	w := newWorld(t)
+	mcp := w.resource.URL + "/mcp"
+	w.cmd("aauth", "enroll", "agent", "--provider", w.provider.URL, "--code", "c0de", "--store", "file")
+	w.cmd("aauth", "servers", "agent", "add", mcp)
+	tok := w.grant("agent", "agent")
+	signReq := map[string]any{"method": "POST", "url": mcp, "headers": jsonCT, "body": payload}
+	signAndSend := func() {
+		t.Helper()
+		code, signed := w.call("POST", "/v1/identities/agent/aauth/sign-request", tok, signReq)
+		if code != 200 {
+			t.Fatalf("sign-request: %d %v", code, signed)
+		}
+		if res := send(t, w.resource.Client(), "POST", mcp, payload, jsonCT, signed["headers"].(map[string]any)); res.StatusCode != 200 {
+			t.Fatalf("resource refused: %d %s", res.StatusCode, res.Header.Get("Signature-Error"))
+		}
+	}
+	signAndSend()
+	before := w.cmd("key", "list", "agent")
+	oldURN := before[strings.Index(before, "urn:jkt:sha-256:"):]
+	oldURN = strings.TrimSpace(strings.SplitN(oldURN, "\n", 2)[0])
+	var tmp bytes.Buffer
+	if err := run([]string{"aauth", "rekey", "agent", "--code", "wrong", "--store", "file", "--alg", "ES256"}, &tmp); err == nil {
+		t.Fatal("rekey with a wrong code succeeded")
+	}
+	if strings.Contains(w.cmd("key", "list", "agent"), "aauth-durable-next") {
+		t.Fatal("a refused rekey left its new key behind")
+	}
+	w.reg.mu.Lock()
+	w.reg.code = "c0de-2"
+	w.reg.mu.Unlock()
+	store := "file"
+	if os.Getenv("AGENTKEY_TEST_SE") == "1" {
+		store = "secure-enclave"
+	}
+	out := w.cmd("aauth", "rekey", "agent", "--code", "c0de-2", "--store", store, "--alg", "ES256")
+	if !strings.Contains(out, "now uses durable key") || !strings.Contains(out, "aauth:agent@") {
+		t.Fatalf("rekey: %s", out)
+	}
+	list := w.cmd("key", "list", "agent")
+	if strings.Contains(list, oldURN) || !strings.Contains(list, "ES256") || !strings.Contains(list, store) || strings.Contains(list, "-next") {
+		t.Fatalf("keys after rekey: %s", list)
+	}
+	dir := filepath.Join(paths.Identities(w.home), "agent")
+	files, _ := os.ReadDir(dir)
+	keyFiles := 0
+	for _, f := range files {
+		if strings.HasPrefix(f.Name(), "aauth-durable") {
+			keyFiles++
+			if strings.Contains(f.Name(), "-next") {
+				t.Fatalf("the new key kept its temporary name: %s", f.Name())
+			}
+		}
+	}
+	if keyFiles != 1 {
+		t.Fatalf("%d durable key files after rekey, want 1", keyFiles)
+	}
+	signAndSend() // the daemon reloads the identity, refreshes with the new key, same client token
 }

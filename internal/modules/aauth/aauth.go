@@ -74,8 +74,21 @@ func (m *Module) Enroll(ctx context.Context, name string, body map[string]string
 	if id.AAuth == nil || id.AAuth.DurableKey == "" {
 		return "", fmt.Errorf("identity %s has no durable key", name)
 	}
+	return m.EnrollKey(ctx, name, id.AAuth.DurableKey, body)
+}
+
+// EnrollKey enrolls one of the identity's aauth-durable keys (for example a new key during a
+// rekey) and returns the agent identifier the provider gave it.
+func (m *Module) EnrollKey(ctx context.Context, name, key string, body map[string]string) (string, error) {
+	id, _, err := m.Core.Identity(name)
+	if err != nil {
+		return "", err
+	}
+	if id.AAuth == nil || id.AAuth.Provider == "" {
+		return "", fmt.Errorf("identity %s has no AAuth provider", name)
+	}
 	data, _ := json.Marshal(body)
-	res, err := m.post(ctx, name, id.AAuth.DurableKey, id.AAuth.TokenURL(), data, httpsig.SchemeHWK, "")
+	res, err := m.post(ctx, name, key, id.AAuth.TokenURL(), data, httpsig.SchemeHWK, "")
 	if err != nil {
 		return "", err
 	}

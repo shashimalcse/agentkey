@@ -43,7 +43,7 @@ import (
 )
 
 // Version of the API and daemon.
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 const maxBody = 8 << 20
 

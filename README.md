@@ -12,13 +12,13 @@ signatures** (RFC 9421), and checks every signature against the key's **policy**
 modules on top: AAuth runs inside the daemon today; OAuth `private_key_jwt` client assertions and
 DPoP proofs work through the core's JWS signing.
 
-Status: early. Keys are in files today. Planned: hardware keys (Secure Enclave, TPM, Windows),
-OAuth and DPoP modules with one-call endpoints, client libraries.
+Status: early. Keys live in the macOS Secure Enclave or in files. Planned: TPM keys (Linux,
+Windows), OAuth and DPoP modules with one-call endpoints, client libraries.
 
 ## Quick start
 
 ```bash
-go install ./cmd/agentkey
+make install        # agentkey, and on macOS the Secure Enclave helper agentkey-se (needs swiftc)
 
 agentkey aauth enroll my-agent --provider https://ap.example --code <one-time code>
 agentkey aauth servers my-agent add https://notes.example/mcp
@@ -36,10 +36,30 @@ sends the request itself.
 |---|---|
 | **Identity** | One agent's keys and settings, for example `my-agent`. Identities never share keys |
 | **Key** | A private key in a store, named by a URI, with one **purpose** fixed at creation |
+| **Store** | Where the private key lives: `secure-enclave` (macOS) or `file` (below) |
 | **Purpose** | Which format the key may sign, and the policy checked on every signature (below) |
 | **Format** | `jws` (compact JWS) or `http-message` (RFC 9421 with a `Signature-Key` header). agentkey builds what it signs; there is no "sign these bytes" |
 | **Module** | A protocol flow built on the core: AAuth today |
 | **Client** | A program allowed to call an identity, with a token (stored only as a SHA-256 hash) and **scopes** |
+
+## Key stores
+
+| Store | Private key | In the identity folder | Notes |
+|---|---|---|---|
+| `secure-enclave` | Inside the Mac's Secure Enclave; never leaves it | A device-bound handle (`<key>.se`, 0600) that only this Mac's Secure Enclave can use | ES256 only. Through `agentkey-se`, a small Swift (CryptoKit) helper; works without code signing or a developer account |
+| `file` | A PKCS#8 PEM file (`<key>.pem`, 0600) | The key itself | Can be copied; `status` says so |
+
+`--store auto` (the default for `aauth enroll` and `key create`) uses the Secure Enclave when the
+helper is installed and the Mac has one, else a file, and says which. `--user-presence` makes every
+signature with a Secure Enclave key ask for Touch ID. Deleting a Secure Enclave key deletes its
+handle; with no other copy, the key is gone for good.
+
+What a Secure Enclave key protects: it can't be copied to another machine or restored from a
+backup. What it doesn't: another program running as the same user can read the handle and ask the
+Secure Enclave to sign with it, as it could use a key file. Touch ID per use, or a future signed
+build that binds keys to agentkey's own signature, closes that.
+
+The helper is found at `$AGENTKEY_SE`, next to the `agentkey` binary, or on `PATH`.
 
 ## Purposes and their policies
 
@@ -63,9 +83,10 @@ assertions for another server, or sign proofs for another origin.
 | `agentkey start` / `stop` | Run it in the background (log in `<data>/agentkeyd.log`) / stop it |
 | `agentkey status [ID] [--json]` | The daemon; each identity's agent, provider, token expiry, servers, keys, clients |
 | `agentkey identity create\|list\|show ID` | Manage identities |
-| `agentkey key create ID NAME --purpose P [--alg ES256\|Ed25519] [...]` | A key for `oauth-client` (`--client-id`, `--audience`…, `--max-lifetime`), `dpop` (`--origin`…) or `raw` |
+| `agentkey key create ID NAME --purpose P [--store S] [--user-presence] [...]` | A key for `oauth-client` (`--client-id`, `--audience`…, `--max-lifetime`), `dpop` (`--origin`…) or `raw` |
 | `agentkey key list ID` / `key delete ID NAME` | List or delete keys |
-| `agentkey aauth enroll ID --provider URL --code CODE [--name NAME] [--alg Ed25519\|ES256]` | Create the durable key and enroll it. The key is deleted if the provider refuses |
+| `agentkey aauth enroll ID --provider URL --code CODE [--name NAME] [--store S] [--alg A]` | Create the durable key and enroll it. The key is deleted if the provider refuses |
+| `agentkey aauth rekey ID --code CODE [--store S]` | Enroll a new durable key under the same agent name, switch to it and delete the old one. Clients and servers stay. Remove the old key's enrollment at the provider |
 | `agentkey aauth import ID DIR` | Take over an existing enrolled identity (a folder with `durable.key`, PKCS#8 PEM, and `enrollment.json` with `agent_provider` and `agent`) without re-enrolling |
 | `agentkey aauth servers ID [list\|add\|remove\|set] [URL...]` | What the identity's ephemeral keys may sign requests for |
 | `agentkey grant ID --client NAME [--scope S]... [--out FILE]` | Issue a client token with scopes `keys`, `aauth`, `oauth`, `dpop` (default `aauth`) |
@@ -100,7 +121,8 @@ name and process id. No call returns a private key.
 |---|---|
 | `<data>` | macOS `~/Library/Application Support/agentkey`, Linux `$XDG_DATA_HOME/agentkey`, Windows `%LOCALAPPDATA%\agentkey`; `AGENTKEY_HOME` overrides |
 | `<data>/identities/<id>/identity.toml` | Keys (URI, purpose, algorithm, public JWK), AAuth provider, agent, servers, OAuth and DPoP policy settings. No private key |
-| `<data>/identities/<id>/<key>.pem` | A key in the **file** store (0600). Hardware stores keep nothing usable here |
+| `<data>/identities/<id>/<key>.se` | A Secure Enclave key's handle (0600): usable only by this Mac's Secure Enclave |
+| `<data>/identities/<id>/<key>.pem` | A key in the **file** store (0600) |
 | `<data>/identities/<id>/clients.json` | Client names, token hashes, scopes |
 | `<data>/identities/<id>/audit.log` | One line per operation |
 
@@ -128,7 +150,8 @@ the needed subset of structured fields are implemented here, in `internal/jose`,
 ## Tests
 
 ```bash
-go test ./...
+make test        # go test ./...: file keys, and the Secure Enclave store against a fake helper
+make test-se     # also this Mac's real Secure Enclave (creates, uses and deletes test keys)
 ```
 
 * **Formats:** JWKs and thumbprints are compared with [aauth-go](https://github.com/aauth-dev/aauth-go);
@@ -136,10 +159,13 @@ go test ./...
   signature base is checked byte for byte.
 * **Policies:** refusal tests for every purpose (a naming JWT for a foreign key, a foreign `aud`, a
   foreign `htu`, lifetimes, extra claims, wrong schemes and URLs).
-* **End to end, for Ed25519 and ES256:** aauth-go's agent provider and resource guard run in-process.
+* **Secure Enclave store:** the helper protocol against a fake helper (the test binary re-run as
+  `agentkey-se` with a software key), and opt-in against the real Secure Enclave.
+* **End to end, for file Ed25519, file ES256 and (opt-in) Secure Enclave keys:** aauth-go's agent provider and resource guard run in-process.
   The test enrolls through the CLI, signs through the daemon's socket with the AAuth module and,
   separately, with only the core endpoints (as a client library would), and the resource verifies
-  both. It also covers scopes, client assertions, DPoP proofs, revocation and `retire`.
+  both. It also covers scopes, client assertions, DPoP proofs, revocation and `retire`. A `rekey` test
+moves an enrolled identity to a new key and signs again with the same client token.
 
 These test-only imports aren't compiled into the binary.
 

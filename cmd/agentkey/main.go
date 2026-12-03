@@ -7,6 +7,7 @@
 //	agentkey key list ID | key delete ID NAME
 //	agentkey aauth enroll ID --provider URL --code CODE [--name NAME] [--alg Ed25519|ES256]
 //	agentkey aauth import ID DIR            (a durable.key + enrollment.json folder)
+//	agentkey aauth rekey ID --code CODE [--store auto|secure-enclave|file]
 //	agentkey aauth servers ID [list|add|remove|set] [URL...]
 //	agentkey grant ID --client NAME [--scope S]... [--out FILE]
 //	agentkey revoke ID --client NAME
@@ -462,7 +463,7 @@ func (c *cli) loadOrCreate(name string) (*identity.Identity, error) {
 
 func (c *cli) aauth(args []string) error {
 	if len(args) == 0 {
-		return usageError("usage: agentkey aauth enroll|import|servers ...")
+		return usageError("usage: agentkey aauth enroll|import|rekey|servers ...")
 	}
 	switch args[0] {
 	case "enroll":
@@ -471,8 +472,10 @@ func (c *cli) aauth(args []string) error {
 		return c.importAAuth(args[1:])
 	case "servers":
 		return c.servers(args[1:])
+	case "rekey":
+		return c.rekey(args[1:])
 	default:
-		return usageError("usage: agentkey aauth enroll|import|servers ...")
+		return usageError("usage: agentkey aauth enroll|import|rekey|servers ...")
 	}
 }
 
@@ -481,12 +484,12 @@ func (c *cli) enroll(args []string) error {
 	provider := fs.String("provider", "", "agent provider URL")
 	code := fs.String("code", "", "one-time enrollment code")
 	name := fs.String("name", "", "agent name (default: the identity's name)")
-	alg := fs.String("alg", keystore.AlgEd25519, "Ed25519 or ES256")
+	ks := storeFlags(fs)
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
-	if err := want(pos, 1, "aauth enroll ID --provider URL --code CODE [--name NAME]"); err != nil {
+	if err := want(pos, 1, "aauth enroll ID --provider URL --code CODE [--name NAME] [--store auto|secure-enclave|file]"); err != nil {
 		return err
 	}
 	if *provider == "" || *code == "" {
@@ -502,7 +505,7 @@ func (c *cli) enroll(args []string) error {
 	if id.Keys[durableKeyName] != nil {
 		return fmt.Errorf("identity %s already has a %s key", id.Name, durableKeyName)
 	}
-	key, err := keystore.CreateFile(id.Dir(), durableKeyName, *alg)
+	key, err := c.createKey(fs, ks, id.Dir(), durableKeyName)
 	if err != nil {
 		return err
 	}
@@ -512,7 +515,7 @@ func (c *cli) enroll(args []string) error {
 	}
 	// The core signs the enrollment request only for the identity's own provider, so record the
 	// provider and the key first; undo both if the provider refuses.
-	c.setDurable(id, key)
+	c.setKey(id, durableKeyName, identity.PurposeAAuthDurable, key)
 	id.AAuth = &identity.AAuth{Provider: *provider, DurableKey: durableKeyName}
 	if err := id.Save(); err != nil {
 		_ = keystore.Delete(key.URI)
@@ -539,9 +542,63 @@ func (c *cli) enroll(args []string) error {
 	return nil
 }
 
-func (c *cli) setDurable(id *identity.Identity, key *keystore.Created) {
-	id.Keys[durableKeyName] = &identity.Key{Purpose: identity.PurposeAAuthDurable, URI: key.URI, Alg: key.Alg,
-		Store: key.Store, Hardware: key.Hardware, PublicJWK: key.PublicJWK, Created: time.Now().UTC().Truncate(time.Second)}
+func (c *cli) setKey(id *identity.Identity, name, purpose string, key *keystore.Created) {
+	id.Keys[name] = &identity.Key{Purpose: purpose, URI: key.URI, Alg: key.Alg, Store: key.Store,
+		Hardware: key.Hardware, PublicJWK: key.PublicJWK, Created: time.Now().UTC().Truncate(time.Second)}
+}
+
+// keyStoreFlags are --store, --alg and --user-presence.
+type keyStoreFlags struct {
+	store, alg   *string
+	userPresence *bool
+}
+
+func storeFlags(fs *flag.FlagSet) keyStoreFlags {
+	return keyStoreFlags{
+		store:        fs.String("store", "auto", "auto, secure-enclave or file"),
+		alg:          fs.String("alg", "", "ES256 or Ed25519 (secure-enclave: ES256 only; file default: Ed25519)"),
+		userPresence: fs.Bool("user-presence", false, "secure-enclave: ask for Touch ID on every signature"),
+	}
+}
+
+// createKey makes a key in the chosen store. auto picks the Secure Enclave when it is available
+// and the algorithm allows it, else a file, and says which and why.
+func (c *cli) createKey(fs *flag.FlagSet, f keyStoreFlags, dir, name string) (*keystore.Created, error) {
+	store, alg := *f.store, *f.alg
+	switch store {
+	case "auto":
+		ok, why := keystore.SEAvailable()
+		switch {
+		case ok && (alg == "" || alg == keystore.AlgES256):
+			store = keystore.StoreSecureEnclave
+		case ok:
+			store, why = keystore.StoreFile, "--alg "+alg+" (the Secure Enclave holds only ES256 keys)"
+			fallthrough
+		default:
+			store = keystore.StoreFile
+			c.say("Using a file key: %s", why)
+		}
+	case keystore.StoreSecureEnclave:
+		if ok, why := keystore.SEAvailable(); !ok {
+			return nil, errors.New("no Secure Enclave key: " + why)
+		}
+		if alg != "" && alg != keystore.AlgES256 {
+			return nil, usageError("the Secure Enclave holds only ES256 keys")
+		}
+	case keystore.StoreFile:
+	default:
+		return nil, usageError("--store must be auto, secure-enclave or file")
+	}
+	if store == keystore.StoreSecureEnclave {
+		return keystore.CreateSE(dir, name, *f.userPresence)
+	}
+	if *f.userPresence {
+		return nil, usageError("--user-presence needs a Secure Enclave key")
+	}
+	if alg == "" {
+		alg = keystore.AlgEd25519
+	}
+	return keystore.CreateFile(dir, name, alg)
 }
 
 // importAAuth takes over an existing enrolled identity folder:
@@ -586,7 +643,7 @@ func (c *cli) importAAuth(args []string) error {
 	if err != nil {
 		return err
 	}
-	c.setDurable(id, key)
+	c.setKey(id, durableKeyName, identity.PurposeAAuthDurable, key)
 	id.AAuth = &identity.AAuth{Provider: enr.Provider, Agent: enr.Agent, DurableKey: durableKeyName}
 	if err := id.Save(); err != nil {
 		return err
@@ -848,7 +905,7 @@ func (c *cli) key(args []string) error {
 func (c *cli) keyCreate(args []string) error {
 	fs := flag.NewFlagSet("key create", flag.ContinueOnError)
 	purpose := fs.String("purpose", "", "oauth-client, dpop or raw")
-	alg := fs.String("alg", keystore.AlgES256, "ES256 or Ed25519")
+	ks := storeFlags(fs)
 	clientID := fs.String("client-id", "", "oauth-client: the client_id")
 	maxLifetime := fs.Duration("max-lifetime", 5*time.Minute, "oauth-client: longest assertion lifetime")
 	var audiences, origins multi
@@ -891,12 +948,11 @@ func (c *cli) keyCreate(args []string) error {
 	if id.Keys[pos[1]] != nil {
 		return fmt.Errorf("identity %s already has a key %q", id.Name, pos[1])
 	}
-	key, err := keystore.CreateFile(id.Dir(), pos[1], *alg)
+	key, err := c.createKey(fs, ks, id.Dir(), pos[1])
 	if err != nil {
 		return err
 	}
-	id.Keys[pos[1]] = &identity.Key{Purpose: *purpose, URI: key.URI, Alg: key.Alg, Store: key.Store,
-		Hardware: key.Hardware, PublicJWK: key.PublicJWK, Created: time.Now().UTC().Truncate(time.Second)}
+	c.setKey(id, pos[1], *purpose, key)
 	switch *purpose {
 	case identity.PurposeOAuthClient:
 		if id.OAuth == nil {
@@ -921,5 +977,90 @@ func (c *cli) keyCreate(args []string) error {
 	}
 	pub, _ := json.Marshal(j)
 	c.say("Public key: %s", pub)
+	return nil
+}
+
+// rekey enrolls a new durable key for an enrolled identity under the same agent name, switches
+// the identity to it and deletes the old key. The identity's clients and servers stay.
+func (c *cli) rekey(args []string) error {
+	fs := flag.NewFlagSet("rekey", flag.ContinueOnError)
+	code := fs.String("code", "", "one-time enrollment code")
+	name := fs.String("name", "", "agent name (default: the current agent's)")
+	ks := storeFlags(fs)
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := want(pos, 1, "aauth rekey ID --code CODE [--store auto|secure-enclave|file]"); err != nil {
+		return err
+	}
+	if *code == "" {
+		return usageError("--code is required")
+	}
+	id, err := identity.Load(c.ids, pos[0])
+	if err != nil {
+		return err
+	}
+	a := id.AAuth
+	if a == nil || a.Agent == "" || id.Keys[a.DurableKey] == nil {
+		return fmt.Errorf("identity %s is not enrolled (use agentkey aauth enroll)", id.Name)
+	}
+	agentName := *name
+	if agentName == "" {
+		local, _, _ := strings.Cut(strings.TrimPrefix(a.Agent, "aauth:"), "@")
+		agentName = local
+	}
+	const next = durableKeyName + "-next"
+	if id.Keys[next] != nil {
+		return fmt.Errorf("identity %s has a %s key from an earlier rekey: delete it first (agentkey key delete %s %s)", id.Name, next, id.Name, next)
+	}
+	key, err := c.createKey(fs, ks, id.Dir(), next)
+	if err != nil {
+		return err
+	}
+	c.setKey(id, next, identity.PurposeAAuthDurable, key)
+	if err := id.Save(); err != nil {
+		_ = keystore.Delete(key.URI)
+		return err
+	}
+	undo := func() {
+		_ = keystore.Delete(key.URI)
+		if id, err := identity.Load(c.ids, pos[0]); err == nil {
+			delete(id.Keys, next)
+			_ = id.Save()
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	agent, err := aauth.New(core.New(c.ids)).EnrollKey(ctx, id.Name, next, map[string]string{"enroll_code": *code, "name": agentName})
+	if err != nil {
+		undo()
+		return fmt.Errorf("enrollment refused: %w", err)
+	}
+	old := id.Keys[a.DurableKey]
+	oldJWK, _ := jose.JWKFrom(old.PublicJWK)
+	newKey := id.Keys[next]
+	delete(id.Keys, next)
+	delete(id.Keys, a.DurableKey)
+	id.Keys[durableKeyName] = newKey
+	a.DurableKey = durableKeyName
+	if agent != a.Agent {
+		c.say("Warning: the provider named the new key %s (was %s)", agent, a.Agent)
+		a.Agent = agent
+	}
+	if err := id.Save(); err != nil {
+		return err
+	}
+	if err := keystore.Delete(old.URI); err != nil {
+		c.say("Warning: the old key could not be deleted: %v", err)
+	}
+	// The new key's file was created as aauth-durable-next.*; give it the durable key's name.
+	if uri, err := keystore.Rename(newKey.URI, durableKeyName); err == nil {
+		newKey.URI = uri
+		_ = id.Save()
+	}
+	j, _ := jose.JWKFrom(newKey.PublicJWK)
+	c.say("Identity %s (%s) now uses durable key %s (%s, %s)", id.Name, agent, j.JKTURN(), newKey.Alg, newKey.Store)
+	c.say("Deleted the old key %s. Remove its enrollment at %s too: AAuth bootstrap has no revocation endpoint.", oldJWK.JKTURN(), a.Provider)
 	return nil
 }

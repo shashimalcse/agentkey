@@ -1,9 +1,9 @@
 // Package keystore creates and opens an identity's private keys. Every key is a crypto.Signer
-// from go.step.sm/crypto/kms, named by a key URI; private key material stays in the store.
+// named by a key URI; private key material stays in its store:
 //
-// Step 1 implements the file store (softkms: a PKCS#8 PEM file, 0600). The hardware stores
-// (Secure Enclave, TPM, Windows) come through smallstep's platform KMS in step 2, behind the
-// same two functions.
+//   - file (softkms:path=…): a PKCS#8 PEM file, 0600, through go.step.sm/crypto/kms/softkms;
+//   - secure-enclave (agentkey-se:path=…): a macOS Secure Enclave key, through the agentkey-se
+//     helper (se.go); the file holds only a device-bound handle.
 package keystore
 
 import (
@@ -109,6 +109,8 @@ func Open(uri string) (crypto.Signer, error) {
 			return nil, err
 		}
 		return km.CreateSigner(&apiv1.CreateSignerRequest{SigningKey: uri})
+	case seScheme:
+		return openSE(uri)
 	default:
 		return nil, fmt.Errorf("key store %q is not supported yet", scheme(uri))
 	}
@@ -117,7 +119,7 @@ func Open(uri string) (crypto.Signer, error) {
 // Delete removes a key from its store.
 func Delete(uri string) error {
 	switch scheme(uri) {
-	case "softkms":
+	case "softkms", seScheme: // a Secure Enclave key has no other copy: removing its handle destroys it
 		err := os.Remove(filePath(uri))
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -126,6 +128,27 @@ func Delete(uri string) error {
 	default:
 		return fmt.Errorf("key store %q is not supported yet", scheme(uri))
 	}
+}
+
+// Rename gives a file or Secure Enclave key's file a new base name in the same folder and
+// returns its new URI. It never overwrites.
+func Rename(uri, name string) (string, error) {
+	sc := scheme(uri)
+	if sc != "softkms" && sc != seScheme {
+		return "", fmt.Errorf("key store %q keeps no file", sc)
+	}
+	old := filePath(uri)
+	dst := filepath.Join(filepath.Dir(old), name+filepath.Ext(old))
+	if _, err := os.Stat(dst); err == nil {
+		return "", fmt.Errorf("%s already exists", dst)
+	}
+	if err := os.Rename(old, dst); err != nil {
+		return "", err
+	}
+	if sc == seScheme {
+		return SEURI(dst), nil
+	}
+	return FileURI(dst), nil
 }
 
 // FileURI is the softkms URI of a key file.
