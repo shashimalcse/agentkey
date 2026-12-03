@@ -184,8 +184,10 @@ lemma no_forgery:
        (Ex k aud #s. Signed(k, C, aud, j)@s & #s < #i)
      | (Ex #r. Reveal(C)@r)"
 
-// G3: ... with the audience configured for the server that accepted it.
-lemma takeover_scope:
+// G3: ... and an allowlist entry works only at the server it was added for: every accepted
+// assertion carries the audience configured for the server that accepted it. Under takeover,
+// this is what bounds the attacker to the servers the person configured.
+lemma audience_scope:
   "All X C j #i. Accept(X, C, j)@i ==>
        (Ex k aud #s #g. Signed(k, C, aud, j)@s & Registered(k, X, aud)@g)
      | (Ex #r. Reveal(C)@r)"
