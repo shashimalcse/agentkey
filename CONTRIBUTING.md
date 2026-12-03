@@ -62,8 +62,12 @@ formal/run.sh   # proves every lemma of every model variant (about a minute)
 3. Tag and push: `git tag v0.7.0 && git push origin v0.7.0`.
 
 The [release workflow](.github/workflows/release.yml) then tests, builds the archives on macOS,
-attests them, creates the GitHub release with the archives and `SHA256SUMS`, and publishes
-`@shashimalcse/agentkey` to npm from the same archives, with provenance.
+attests them, creates the GitHub release as a draft with the archives and `SHA256SUMS`, publishes
+`@shashimalcse/agentkey` to npm from the same archives, with provenance, and then publishes the
+GitHub release.
+
+If the run fails, fix the cause and rerun it. It skips what an earlier run already published, so
+the GitHub release and the npm package always hold the same build.
 
 Before the first release, set up publishing to npm once, in one of two ways:
 
