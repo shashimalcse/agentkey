@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds the release archives into dist/: one per platform, each with agentkey (and, on macOS,
-# the agentkey-se helper), LICENSE and README.md, plus SHA256SUMS and the Homebrew formula.
+# the agentkey-se helper), LICENSE and README.md, plus SHA256SUMS. scripts/npm.sh then packs
+# the npm package from them.
 #
 #   scripts/dist.sh            all platforms; macOS archives need swiftc, so run it on a Mac
 #   scripts/dist.sh linux      only the Linux archives
@@ -37,8 +38,5 @@ for p in $PLATFORMS; do
 done
 
 (cd dist && shasum -a 256 ./*.tar.gz | sed 's| \./| |' >SHA256SUMS)
-if [ "${1:-all}" = all ]; then
-	scripts/formula.sh "$VERSION" dist/SHA256SUMS >dist/agentkey.rb
-fi
 echo "dist: agentkey $VERSION"
 cat dist/SHA256SUMS

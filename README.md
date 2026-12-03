@@ -31,16 +31,28 @@ and ships with protocol modules for [AAuth](docs/aauth.md) agent identity and
 
 ## Install
 
-On macOS 13+ or Linux:
+On macOS 13+ or Linux (x64, ARM64), with Node.js 18 or later:
+
+```bash
+npx @shashimalcse/agentkey start
+```
+
+For a permanent `agentkey` command, install the package globally:
+
+```bash
+npm install -g @shashimalcse/agentkey
+```
+
+Without Node.js, the install script downloads a release, checks it against the release's
+checksums and installs it into `~/.local/bin`, for your user only:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shashimalcse/agentkey/main/install.sh | sh
 ```
 
-Or with Homebrew: `brew install shashimalcse/tap/agentkey`. The script checks the download against
-the release's checksums and installs into `~/.local/bin`, for your user only. See
-[Installing agentkey](docs/install.md) for how agentkeyd runs, upgrading, uninstalling,
-verifying a release and building from source.
+The [release archives](https://github.com/shashimalcse/agentkey/releases) can also be installed by
+hand. See [Installing agentkey](docs/install.md) for how agentkeyd runs, upgrading,
+uninstalling, verifying a release and building from source.
 
 ## Quick start
 

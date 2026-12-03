@@ -3,6 +3,9 @@
 agentkey runs on macOS 13 or later (Apple silicon and Intel) and on Linux (x86-64 and ARM64). It
 installs for your user only: no administrator rights, containers or developer tools.
 
+The npm package and the install script install the same programs, from the same release. Use one
+of them.
+
 - [Install](#install)
 - [Running agentkeyd](#running-agentkeyd)
 - [Upgrade](#upgrade)
@@ -11,6 +14,31 @@ installs for your user only: no administrator rights, containers or developer to
 - [Build from source](#build-from-source)
 
 ## Install
+
+### With npm
+
+With Node.js 18 or later, run agentkey without installing it:
+
+```bash
+npx @shashimalcse/agentkey start
+npx @shashimalcse/agentkey status
+```
+
+or install it for a permanent `agentkey` command:
+
+```bash
+npm install -g @shashimalcse/agentkey
+agentkey start
+```
+
+The package has no dependencies. It contains the programs for every supported system and a small
+launcher that runs the one for yours. On its first run, the launcher copies the programs to
+`<data>/bin/<version>/`, in agentkey's data folder (see [Uninstall](#uninstall) for where that
+is), and runs them from there. agentkeyd keeps running in the background after `agentkey start`
+returns, and npm can delete its cache, or the global package on an upgrade, at any time; the copy
+keeps agentkeyd's program, and the Secure Enclave helper next to it, in place while it runs. Each
+later run checks the copy against the package and copies again only if they differ, and removes
+the folders of other versions unless agentkeyd is running from one.
 
 ### With the install script
 
@@ -35,14 +63,6 @@ To pass options, download the script first:
 curl -fsSLO https://raw.githubusercontent.com/shashimalcse/agentkey/main/install.sh
 sh install.sh --version 0.7.0
 ```
-
-### With Homebrew
-
-```bash
-brew install shashimalcse/tap/agentkey
-```
-
-The formula installs the same release archives as the script.
 
 ### By hand
 
@@ -72,19 +92,39 @@ doesn't need to run before something asks for it.
 
 ## Upgrade
 
-Run the install script again, or `brew upgrade agentkey`. A running agentkeyd keeps the old
-version until it restarts; the install script restarts it, and so does the next `agentkey start`
-when it finds an older agentkeyd running. Identities, keys and client tokens are kept.
+With npm, run `npm update -g @shashimalcse/agentkey`, or with `npx`, ask for the newer version
+(`npx @shashimalcse/agentkey@latest start`). With the install script, run it again.
+
+A running agentkeyd keeps the old version until it restarts; the install script restarts it, and
+so does the next `agentkey start` when it finds an older agentkeyd running. Identities, keys and
+client tokens are kept.
 
 ## Uninstall
 
+Installed with npm:
+
 ```bash
-sh install.sh --uninstall      # or: agentkey stop && brew uninstall agentkey
+agentkey stop
+npm uninstall -g @shashimalcse/agentkey
+rm -rf ~/.local/share/agentkey/bin                       # Linux
+rm -rf ~/"Library/Application Support/agentkey/bin"      # macOS
 ```
 
-This stops agentkeyd and removes the programs. **Your identities and keys
-are kept**, in `~/Library/Application Support/agentkey` on macOS and `~/.local/share/agentkey` on
-Linux, so reinstalling picks them up again. To delete an identity and its keys, run
+`<data>/bin` holds only the launcher's copies of the programs. With `npx`, run
+`npx @shashimalcse/agentkey stop` and remove `<data>/bin`.
+
+Installed with the install script:
+
+```bash
+sh install.sh --uninstall
+```
+
+This stops agentkeyd and removes the programs.
+
+**Your identities and keys are kept** in agentkey's data folder, `<data>`:
+`~/Library/Application Support/agentkey` on macOS and `$XDG_DATA_HOME/agentkey`, else
+`~/.local/share/agentkey`, on Linux (or `AGENTKEY_HOME` if you set it). Reinstalling picks them up
+again. To delete an identity and its keys, run
 `agentkey retire ID` before uninstalling. Secure Enclave keys are destroyed when their identity is
 retired; deleting the folder by hand also makes them unusable.
 
@@ -102,8 +142,13 @@ This confirms the archive was built from this repository by that workflow, and f
 commit.
 
 The macOS programs have an ad-hoc signature, not an Apple Developer ID, and aren't notarized.
-macOS runs them when they're installed with the script, Homebrew or `curl`, which don't mark
-files as downloaded.
+macOS runs them when they're installed with npm, the script or `curl`, which don't mark files as
+downloaded.
+
+The npm package is published by the same workflow, with an
+[npm provenance statement](https://docs.npmjs.com/generating-provenance-statements) that links it
+to the workflow run and commit; `npm audit signatures` checks it. Its programs are the ones in the
+release archives.
 
 ## Build from source
 

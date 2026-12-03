@@ -57,13 +57,21 @@ formal/run.sh   # proves every lemma of every model variant (about a minute)
 
 1. Set `Version` in `internal/server/server.go` and move the changelog's `Unreleased` entries
    under the new version, with the date and a compare link.
-2. Check the archives build: `make dist` (on a Mac, for the Secure Enclave helper).
+2. Check the archives and the npm package build: `make npm` (on a Mac, for the Secure Enclave
+   helper; it needs Node.js).
 3. Tag and push: `git tag v0.7.0 && git push origin v0.7.0`.
 
 The [release workflow](.github/workflows/release.yml) then tests, builds the archives on macOS,
-attests them, and creates the GitHub release with the archives, `SHA256SUMS` and `agentkey.rb`.
-Copy `agentkey.rb` to `Formula/agentkey.rb` in the
-[Homebrew tap](https://github.com/shashimalcse/homebrew-tap).
+attests them, creates the GitHub release with the archives and `SHA256SUMS`, and publishes
+`@shashimalcse/agentkey` to npm from the same archives, with provenance.
+
+Before the first release, set up publishing to npm once, in one of two ways:
+
+- Create an npm automation token that can publish `@shashimalcse/agentkey`, and add it to the
+  repository's Actions secrets as `NPM_TOKEN`.
+- Or, once the package exists on npmjs.com, add a trusted publisher for it (this repository and
+  `release.yml`). npm then accepts the workflow's OIDC token, and `NPM_TOKEN` can be removed from
+  the secrets and the workflow.
 
 ## Security issues
 

@@ -1,0 +1,30 @@
+{
+  "name": "@shashimalcse/agentkey",
+  "version": "0.0.0-dev",
+  "description": "Keys for AI agents, held outside the agent: a per-user service that signs for an agent under a policy per key.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shashimalcse/agentkey",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/shashimalcse/agentkey#readme",
+  "bugs": "https://github.com/shashimalcse/agentkey/issues",
+  "keywords": ["agent", "keys", "signing", "aauth", "oauth", "secure-enclave"],
+  "bin": {
+    "agentkey": "bin/agentkey.js"
+  },
+  "files": ["bin", "dist"],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": ["darwin", "linux"],
+  "cpu": ["x64", "arm64"],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}
