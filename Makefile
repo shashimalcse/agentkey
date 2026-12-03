@@ -1,7 +1,7 @@
 # agentkey and, on macOS, its Secure Enclave helper (agentkey-se, Swift/CryptoKit).
 BIN ?= $(shell go env GOPATH)/bin
 
-.PHONY: all build install test test-se clean
+.PHONY: all build install test test-se dist clean
 all: build
 
 build:
@@ -23,5 +23,9 @@ test:
 test-se: build
 	AGENTKEY_TEST_SE=1 AGENTKEY_SE=$(CURDIR)/bin/agentkey-se go test ./...
 
+# Release archives, SHA256SUMS and the Homebrew formula in dist/ (see scripts/dist.sh).
+dist:
+	scripts/dist.sh
+
 clean:
-	rm -rf bin
+	rm -rf bin dist

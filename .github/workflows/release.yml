@@ -1,0 +1,46 @@
+# Publishes a release when a version tag (v0.7.0) is pushed: tests, builds the archives on macOS
+# (the Secure Enclave helper needs swiftc), attests where they were built, and creates the GitHub
+# release with the archives, SHA256SUMS and the Homebrew formula.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write     # create the release
+  id-token: write     # sign the build attestation
+  attestations: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Check the tag matches the version
+        run: |
+          v=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' internal/server/server.go)
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME but internal/server/server.go has $v" >&2
+            exit 1
+          fi
+
+      - run: go test ./...
+      - run: scripts/dist.sh
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          awk -v h="## [$v]" 'index($0, h) == 1 { on = 1; next } /^## \[/ { on = 0 } on' CHANGELOG.md >notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "agentkey $v" --notes-file notes.md \
+            dist/*.tar.gz dist/SHA256SUMS dist/agentkey.rb

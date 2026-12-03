@@ -4,6 +4,21 @@ All notable changes to agentkey are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/); before 1.0, a minor version may break compatibility.
 
+## [Unreleased]
+
+### Added
+
+- Release archives for macOS (Apple silicon, Intel) and Linux (x86-64, ARM64), built by GitHub
+  Actions with SHA256SUMS and build attestations, and a Homebrew formula.
+- `install.sh`: installs a release for the current user after checking its checksum; `--uninstall`
+  removes it and keeps identities.
+- [Installing agentkey](docs/install.md).
+
+### Changed
+
+- `agentkey start` restarts a running agentkeyd that is older than the CLI.
+- A data folder whose socket path is too long for a unix socket is refused with a clear error.
+
 ## [0.6.0] - 2026-12-03
 
 ### Security

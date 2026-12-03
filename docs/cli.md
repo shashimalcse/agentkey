@@ -12,8 +12,8 @@ a running agentkeyd picks up changes on its next request.
 | Command | Description |
 |---|---|
 | `agentkey serve` | Run agentkeyd in the foreground |
-| `agentkey start` | Run agentkeyd in the background; log in `<data>/agentkeyd.log` |
-| `agentkey stop` | Stop the background agentkeyd |
+| `agentkey start` | Run agentkeyd in the background; log in `<data>/agentkeyd.log`. Restarts a running agentkeyd that is older than this `agentkey` |
+| `agentkey stop` | Stop agentkeyd |
 | `agentkey status [ID] [--json]` | The service, and each identity's agent, provider, token expiry, servers, keys and clients |
 | `agentkey version` | Print the version |
 

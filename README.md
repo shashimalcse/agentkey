@@ -31,17 +31,16 @@ and ships with protocol modules for [AAuth](docs/aauth.md) agent identity and
 
 ## Install
 
-Requires Go 1.27 or later. On macOS, the Secure Enclave helper also needs the Swift compiler
-(installed with Xcode or the Command Line Tools).
+On macOS 13+ or Linux:
 
 ```bash
-git clone https://github.com/shashimalcse/agentkey
-cd agentkey
-make install        # installs agentkey, and on macOS agentkey-se, into $(go env GOPATH)/bin
+curl -fsSL https://raw.githubusercontent.com/shashimalcse/agentkey/main/install.sh | sh
 ```
 
-Without `make`, `go install github.com/shashimalcse/agentkey/cmd/agentkey@latest` installs the
-CLI alone; keys are then stored in files.
+Or with Homebrew: `brew install shashimalcse/tap/agentkey`. The script checks the download against
+the release's checksums and installs into `~/.local/bin`, for your user only. See
+[Installing agentkey](docs/install.md) for how agentkeyd runs, upgrading, uninstalling,
+verifying a release and building from source.
 
 ## Quick start
 
@@ -97,6 +96,7 @@ See [Architecture](docs/architecture.md) for stores, purposes, policies and file
 
 | Guide | |
 |---|---|
+| [Installing](docs/install.md) | Install, upgrade, uninstall, verify a release |
 | [AAuth](docs/aauth.md) | Enroll an agent, sign requests, refresh tokens, rotate keys |
 | [OAuth `private_key_jwt`](docs/oauth.md) | Client assertions for authorization servers |
 | [DPoP](docs/dpop.md) | Proof-of-possession proofs through the core |
@@ -111,7 +111,8 @@ See [Architecture](docs/architecture.md) for stores, purposes, policies and file
 - A DPoP module that builds proofs from the key's settings
 - TPM-backed keys on Linux and Windows
 - Client libraries for Python, TypeScript and Go, and an MCP bridge for clients that can't be changed
-- Binding callers to a program (not only a token), and a signed build
+- Windows
+- Binding callers to a program (not only a token)
 
 ## Contributing
 
