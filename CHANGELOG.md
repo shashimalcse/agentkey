@@ -9,7 +9,11 @@ All notable changes to agentkey are listed here. The format follows
 ### Added
 
 - Release archives for macOS (Apple silicon, Intel) and Linux (x86-64, ARM64), built by GitHub
-  Actions with SHA256SUMS and build attestations, and a Homebrew formula.
+  Actions with SHA256SUMS and build attestations.
+- npm package `@shashimalcse/agentkey`: `npx @shashimalcse/agentkey start`, or
+  `npm install -g @shashimalcse/agentkey`. It bundles the release's programs for every platform,
+  has no dependencies, and runs them from a copy in `<data>/bin/<version>` so agentkeyd never runs
+  from npm's cache.
 - `install.sh`: installs a release for the current user after checking its checksum; `--uninstall`
   removes it and keeps identities.
 - [Installing agentkey](docs/install.md).

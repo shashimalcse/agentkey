@@ -19,9 +19,19 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
       - run: go test ./...
+      - run: node --test npm/test/*.test.js
       - name: Release archives build
         run: scripts/dist.sh ${{ matrix.os == 'ubuntu-latest' && 'linux' || 'all' }}
+      - name: npm package stages and runs
+        run: |
+          scripts/npm.sh
+          prefix=$(mktemp -d)
+          npm install -g --prefix "$prefix" ./dist/shashimalcse-agentkey-*.tgz
+          AGENTKEY_HOME=$(mktemp -d /tmp/ak.XXXX) "$prefix/bin/agentkey" version
