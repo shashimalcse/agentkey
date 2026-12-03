@@ -13,6 +13,10 @@
 //	POST /v1/identities/{id}/keys/{key}/sign/jws             {header, claims} -> {jws}
 //	POST /v1/identities/{id}/keys/{key}/sign/http-message    {method, url, headers, body, signature_key, components} -> {headers}
 //
+//	OAuth module (scope "oauth")
+//	POST /v1/identities/{id}/oauth/client-assertion          {key?, audience?} -> {assertion, expires_at, ...}
+//	GET  /v1/identities/{id}/oauth/jwks                      any scope   the oauth-client keys' public JWK Set
+//
 //	AAuth module (scope "aauth")
 //	POST /v1/identities/{id}/aauth/sign-request              {method, url, headers, body} -> {headers}
 //	POST /v1/identities/{id}/aauth/challenge                 {method, url, status, headers} -> {action, reason}
@@ -39,11 +43,12 @@ import (
 	"github.com/shashimalcse/agentkey/internal/httpsig"
 	"github.com/shashimalcse/agentkey/internal/identity"
 	"github.com/shashimalcse/agentkey/internal/modules/aauth"
+	"github.com/shashimalcse/agentkey/internal/modules/oauth"
 	"github.com/shashimalcse/agentkey/internal/policy"
 )
 
 // Version of the API and daemon.
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 const maxBody = 8 << 20
 
@@ -51,6 +56,7 @@ const maxBody = 8 << 20
 type Server struct {
 	Core       *core.Core
 	AAuth      *aauth.Module
+	OAuth      *oauth.Module
 	AdminToken string
 	Logger     *log.Logger
 }
@@ -68,6 +74,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/identities/{id}/keys", s.createKey)
 	mux.HandleFunc("POST /v1/identities/{id}/keys/{key}/sign/jws", s.signJWS)
 	mux.HandleFunc("POST /v1/identities/{id}/keys/{key}/sign/http-message", s.signHTTP)
+	mux.HandleFunc("POST /v1/identities/{id}/oauth/client-assertion", s.oauthAssertion)
+	mux.HandleFunc("GET /v1/identities/{id}/oauth/jwks", s.oauthJWKS)
 	mux.HandleFunc("POST /v1/identities/{id}/aauth/sign-request", s.aauthSign)
 	mux.HandleFunc("POST /v1/identities/{id}/aauth/challenge", s.aauthChallenge)
 	return mux
@@ -209,6 +217,41 @@ func (s *Server) signHTTP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"headers": headers})
 }
 
+func (s *Server) oauthAssertion(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.authorize(w, r, identity.ScopeOAuth, false)
+	if !ok {
+		return
+	}
+	var in struct {
+		Key      string `json:"key"`
+		Audience string `json:"audience"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	a, err := s.OAuth.ClientAssertion(c.id.Name, in.Key, in.Audience)
+	if err != nil {
+		c.audit("oauth.client-assertion", fmt.Sprintf("REFUSED key=%s aud=%s: %v", in.Key, in.Audience, err))
+	}
+	if s.fail(w, err) {
+		return
+	}
+	c.audit("oauth.client-assertion", fmt.Sprintf("key=%s client_id=%s aud=%s", a.Key, a.ClientID, a.Audience))
+	writeJSON(w, http.StatusOK, a)
+}
+
+func (s *Server) oauthJWKS(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.authorize(w, r, "", true)
+	if !ok {
+		return
+	}
+	jwks, err := s.OAuth.JWKS(c.id.Name, r.URL.Query().Get("key"))
+	if s.fail(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, jwks)
+}
+
 func (s *Server) aauthSign(w http.ResponseWriter, r *http.Request) {
 	c, ok := s.authorize(w, r, identity.ScopeAAuth, false)
 	if !ok {
@@ -291,12 +334,19 @@ func (s *Server) fail(w http.ResponseWriter, err error) bool {
 		return false
 	case policy.IsRefused(err):
 		writeError(w, http.StatusForbidden, err.Error())
+	case isInput(err):
+		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, core.ErrNoKey), errors.Is(err, identity.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	default:
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 	}
 	return true
+}
+
+func isInput(err error) bool {
+	var e *oauth.InputError
+	return errors.As(err, &e)
 }
 
 // --- listening -------------------------------------------------------------------------------------

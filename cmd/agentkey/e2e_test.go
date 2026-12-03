@@ -25,6 +25,7 @@ import (
 	"github.com/shashimalcse/agentkey/internal/core"
 	"github.com/shashimalcse/agentkey/internal/jose"
 	"github.com/shashimalcse/agentkey/internal/modules/aauth"
+	"github.com/shashimalcse/agentkey/internal/modules/oauth"
 	"github.com/shashimalcse/agentkey/internal/paths"
 	"github.com/shashimalcse/agentkey/internal/server"
 )
@@ -112,7 +113,7 @@ func newWorld(t *testing.T) *world {
 		t.Fatal(err)
 	}
 	cr := core.New(paths.Identities(home))
-	hs := &http.Server{Handler: (&server.Server{Core: cr, AAuth: aauth.New(cr), AdminToken: "admin-secret"}).Handler(),
+	hs := &http.Server{Handler: (&server.Server{Core: cr, AAuth: aauth.New(cr), OAuth: oauth.New(cr), AdminToken: "admin-secret"}).Handler(),
 		ConnContext: server.ConnContext}
 	go hs.Serve(l)
 	t.Cleanup(func() { hs.Close() })
@@ -322,6 +323,29 @@ func endToEnd(t *testing.T, alg, store string) {
 	}
 	if code, _ := w.call("POST", "/v1/identities/agent/keys/gh/sign/jws", libTok, assertion("https://evil.example/token")); code != 403 {
 		t.Fatalf("assertion for a foreign audience: %d", code)
+	}
+	// The OAuth module: one call, the key's own settings, scope oauth.
+	oauthTok := w.grant("agent", "oauth-client", "oauth")
+	if code, _ := w.call("POST", "/v1/identities/agent/oauth/client-assertion", libTok, map[string]any{"key": "gh"}); code != 403 {
+		t.Fatalf("a keys-only client used the OAuth module: %d", code)
+	}
+	code, oa := w.call("POST", "/v1/identities/agent/oauth/client-assertion", oauthTok, map[string]any{"key": "gh"})
+	if code != 200 || oa["client_assertion_type"] != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
+		t.Fatalf("module assertion: %d %v", code, oa)
+	}
+	if _, c, err := jose.Verify(oa["assertion"].(string), pub); err != nil || c["iss"] != "agent-1" || c["aud"] != "https://as.example/token" {
+		t.Fatalf("module assertion does not verify: %v %v", c, err)
+	}
+	if code, _ := w.call("POST", "/v1/identities/agent/oauth/client-assertion", oauthTok,
+		map[string]any{"key": "gh", "audience": "https://evil.example/token"}); code != 403 {
+		t.Fatalf("module assertion for a foreign audience: %d", code)
+	}
+	if code, out := w.call("POST", "/v1/identities/agent/oauth/client-assertion", oauthTok, map[string]any{"key": "nope"}); code != 400 {
+		t.Fatalf("unknown key: %d %v", code, out)
+	}
+	if code, jwks := w.call("GET", "/v1/identities/agent/oauth/jwks", oauthTok, nil); code != 200 ||
+		jwks["keys"].([]any)[0].(map[string]any)["kid"] != ghJWK.Thumbprint() {
+		t.Fatalf("JWKS: %d %v", code, jwks)
 	}
 	proof := func(htu string) map[string]any {
 		return map[string]any{"header": map[string]any{"typ": "dpop+jwt"},

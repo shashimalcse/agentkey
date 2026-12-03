@@ -9,11 +9,11 @@ them, and each key can only sign what its purpose allows.
 
 agentkey is protocol-neutral. Its core signs in two formats, **JWS** and **HTTP message
 signatures** (RFC 9421), and checks every signature against the key's **policy**. Protocols are
-modules on top: AAuth runs inside the daemon today; OAuth `private_key_jwt` client assertions and
-DPoP proofs work through the core's JWS signing.
+modules on top: AAuth (agent identity and signed requests) and OAuth `private_key_jwt` client
+assertions run inside the daemon; DPoP proofs work through the core's JWS signing.
 
-Status: early. Keys live in the macOS Secure Enclave or in files. Planned: TPM keys (Linux,
-Windows), OAuth and DPoP modules with one-call endpoints, client libraries.
+Status: early. Keys live in the macOS Secure Enclave or in files. Planned: a DPoP module, TPM
+keys (Linux, Windows), client libraries.
 
 ## Quick start
 
@@ -39,7 +39,7 @@ sends the request itself.
 | **Store** | Where the private key lives: `secure-enclave` (macOS) or `file` (below) |
 | **Purpose** | Which format the key may sign, and the policy checked on every signature (below) |
 | **Format** | `jws` (compact JWS) or `http-message` (RFC 9421 with a `Signature-Key` header). agentkey builds what it signs; there is no "sign these bytes" |
-| **Module** | A protocol flow built on the core: AAuth today |
+| **Module** | A protocol flow built on the core: AAuth and OAuth today |
 | **Client** | A program allowed to call an identity, with a token (stored only as a SHA-256 hash) and **scopes** |
 
 ## Key stores
@@ -89,6 +89,9 @@ assertions for another server, or sign proofs for another origin.
 | `agentkey aauth rekey ID --code CODE [--store S]` | Enroll a new durable key under the same agent name, switch to it and delete the old one. Clients and servers stay. Remove the old key's enrollment at the provider |
 | `agentkey aauth import ID DIR` | Take over an existing enrolled identity (a folder with `durable.key`, PKCS#8 PEM, and `enrollment.json` with `agent_provider` and `agent`) without re-enrolling |
 | `agentkey aauth servers ID [list\|add\|remove\|set] [URL...]` | What the identity's ephemeral keys may sign requests for |
+| `agentkey oauth assertion ID [--key K] [--audience A] [--json]` | Print a signed client assertion (the key and audience may be left out when there is only one) |
+| `agentkey oauth jwks ID [--key K]` | Print the public JWK Set of the identity's `oauth-client` keys, to register with the authorization server |
+| `agentkey oauth set ID KEY [--client-id ID] [--audience A]... [--max-lifetime D]` | Change a key's OAuth settings, for example the `client_id` the server assigned |
 | `agentkey grant ID --client NAME [--scope S]... [--out FILE]` | Issue a client token with scopes `keys`, `aauth`, `oauth`, `dpop` (default `aauth`) |
 | `agentkey revoke ID --client NAME` | Remove a client; effective immediately |
 | `agentkey retire ID [--yes]` | Delete the identity and its keys. AAuth has no revocation endpoint: remove the enrollment at the provider too |
@@ -108,6 +111,8 @@ HTTP with JSON over the unix socket `<data>/agentkeyd.sock` (0600). Every call s
 | `POST /v1/identities/{id}/keys` | `keys` | `{purpose: "aauth-ephemeral"}` → a new in-memory key |
 | `POST /v1/identities/{id}/keys/{key}/sign/jws` | `keys` | `{header, claims}` → `{jws}`; agentkey sets `alg`, and `jwk` or `kid` as the purpose requires |
 | `POST /v1/identities/{id}/keys/{key}/sign/http-message` | `keys` | `{method, url, headers, body, signature_key: {scheme, jwt}, components}` → `{headers}` |
+| `POST /v1/identities/{id}/oauth/client-assertion` | `oauth` | `{key?, audience?}` → `{assertion, client_assertion_type, expires_at, key, client_id, audience}` |
+| `GET /v1/identities/{id}/oauth/jwks` | any | the `oauth-client` keys' public JWK Set (`?key=` for one) |
 | `POST /v1/identities/{id}/aauth/sign-request` | `aauth` | `{method, url, headers, body}` → `{headers}`: the module refreshes the agent token as needed |
 | `POST /v1/identities/{id}/aauth/challenge` | `aauth` | `{method, url, status, headers}` → `{action: retry\|fail, reason}` |
 
@@ -140,6 +145,21 @@ name and process id. No call returns a private key.
 A client with the `keys` scope can run the same flow itself through the core endpoints (an
 in-memory key, a naming JWT, signed requests), under the same policies.
 
+## OAuth module (`private_key_jwt`)
+
+1. Create a key for the client: `agentkey key create my-agent gh --purpose oauth-client
+   --client-id CLIENT_ID --audience https://as.example/token` (ES256 by default, in the Secure
+   Enclave when available).
+2. Register its public keys with the authorization server: `agentkey oauth jwks my-agent`. Each key
+   carries `kid` = its RFC 7638 thumbprint, which assertions also carry.
+3. Before each token request, ask for an assertion (`oauth/client-assertion`, or
+   `agentkey oauth assertion my-agent`) and send it as `client_assertion` with
+   `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`.
+
+Each assertion has `iss = sub = client_id`, an allowed `aud`, `iat`, a fresh `jti`, and `exp` 60
+seconds out (or the key's `max_lifetime`, if shorter). The `oauth-client` policy refuses anything
+else, so a client with the `oauth` scope can't get assertions for another server or a longer life.
+
 ## Implementation
 
 The binary depends only on [`go.step.sm/crypto/kms`](https://pkg.go.dev/go.step.sm/crypto/kms)
@@ -157,6 +177,8 @@ make test-se     # also this Mac's real Secure Enclave (creates, uses and delete
 * **Formats:** JWKs and thumbprints are compared with [aauth-go](https://github.com/aauth-dev/aauth-go);
   RFC 9421 signatures are verified by [yaronf/httpsign](https://github.com/yaronf/httpsign); one
   signature base is checked byte for byte.
+* **OAuth module:** assertions verified by [golang-jwt](https://github.com/golang-jwt/jwt) as RFC 7523
+  requires; key and audience selection; lifetimes; JWKS.
 * **Policies:** refusal tests for every purpose (a naming JWT for a foreign key, a foreign `aud`, a
   foreign `htu`, lifetimes, extra claims, wrong schemes and URLs).
 * **Secure Enclave store:** the helper protocol against a fake helper (the test binary re-run as
@@ -164,7 +186,8 @@ make test-se     # also this Mac's real Secure Enclave (creates, uses and delete
 * **End to end, for file Ed25519, file ES256 and (opt-in) Secure Enclave keys:** aauth-go's agent provider and resource guard run in-process.
   The test enrolls through the CLI, signs through the daemon's socket with the AAuth module and,
   separately, with only the core endpoints (as a client library would), and the resource verifies
-  both. It also covers scopes, client assertions, DPoP proofs, revocation and `retire`. A `rekey` test
+  both. It also covers scopes, client assertions (through the core and the OAuth module), DPoP proofs,
+revocation and `retire`. A `rekey` test
 moves an enrolled identity to a new key and signs again with the same client token.
 
 These test-only imports aren't compiled into the binary.

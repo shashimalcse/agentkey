@@ -9,6 +9,8 @@
 //	agentkey aauth import ID DIR            (a durable.key + enrollment.json folder)
 //	agentkey aauth rekey ID --code CODE [--store auto|secure-enclave|file]
 //	agentkey aauth servers ID [list|add|remove|set] [URL...]
+//	agentkey oauth assertion ID [--key K] [--audience A] | oauth jwks ID [--key K]
+//	agentkey oauth set ID KEY [--client-id ID] [--audience A]... [--max-lifetime D]
 //	agentkey grant ID --client NAME [--scope S]... [--out FILE]
 //	agentkey revoke ID --client NAME
 //	agentkey retire ID [--yes]
@@ -43,6 +45,7 @@ import (
 	"github.com/shashimalcse/agentkey/internal/jose"
 	"github.com/shashimalcse/agentkey/internal/keystore"
 	"github.com/shashimalcse/agentkey/internal/modules/aauth"
+	"github.com/shashimalcse/agentkey/internal/modules/oauth"
 	"github.com/shashimalcse/agentkey/internal/paths"
 	"github.com/shashimalcse/agentkey/internal/server"
 )
@@ -66,7 +69,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return usageError("usage: agentkey serve|start|stop|status|identity|key|aauth|grant|revoke|retire|version")
+		return usageError("usage: agentkey serve|start|stop|status|identity|key|aauth|oauth|grant|revoke|retire|version")
 	}
 	data, err := paths.DataDir()
 	if err != nil {
@@ -86,6 +89,8 @@ func run(args []string, out io.Writer) error {
 		return c.identity(args[1:])
 	case "key":
 		return c.key(args[1:])
+	case "oauth":
+		return c.oauth(args[1:])
 	case "aauth":
 		return c.aauth(args[1:])
 	case "grant":
@@ -156,7 +161,7 @@ func (c *cli) serve() error {
 		return err
 	}
 	cr := core.New(c.ids)
-	srv := &server.Server{Core: cr, AAuth: aauth.New(cr), AdminToken: admin, Logger: logger}
+	srv := &server.Server{Core: cr, AAuth: aauth.New(cr), OAuth: oauth.New(cr), AdminToken: admin, Logger: logger}
 	hs := &http.Server{Handler: srv.Handler(), ConnContext: server.ConnContext, ReadHeaderTimeout: 10 * time.Second}
 	done := make(chan os.Signal, 1)
 	signal.Notify(done, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
@@ -564,6 +569,11 @@ func storeFlags(fs *flag.FlagSet) keyStoreFlags {
 // createKey makes a key in the chosen store. auto picks the Secure Enclave when it is available
 // and the algorithm allows it, else a file, and says which and why.
 func (c *cli) createKey(fs *flag.FlagSet, f keyStoreFlags, dir, name string) (*keystore.Created, error) {
+	return c.createKeyDefault(fs, f, dir, name, keystore.AlgEd25519)
+}
+
+// createKeyDefault is createKey with the algorithm a file key gets when --alg isn't given.
+func (c *cli) createKeyDefault(fs *flag.FlagSet, f keyStoreFlags, dir, name, fileAlg string) (*keystore.Created, error) {
 	store, alg := *f.store, *f.alg
 	switch store {
 	case "auto":
@@ -596,7 +606,7 @@ func (c *cli) createKey(fs *flag.FlagSet, f keyStoreFlags, dir, name string) (*k
 		return nil, usageError("--user-presence needs a Secure Enclave key")
 	}
 	if alg == "" {
-		alg = keystore.AlgEd25519
+		alg = fileAlg
 	}
 	return keystore.CreateFile(dir, name, alg)
 }
@@ -948,7 +958,12 @@ func (c *cli) keyCreate(args []string) error {
 	if id.Keys[pos[1]] != nil {
 		return fmt.Errorf("identity %s already has a key %q", id.Name, pos[1])
 	}
-	key, err := c.createKey(fs, ks, id.Dir(), pos[1])
+	// OAuth servers widely accept ES256 for client assertions and DPoP; few know "Ed25519".
+	fileAlg := keystore.AlgEd25519
+	if *purpose == identity.PurposeOAuthClient || *purpose == identity.PurposeDPoP {
+		fileAlg = keystore.AlgES256
+	}
+	key, err := c.createKeyDefault(fs, ks, id.Dir(), pos[1], fileAlg)
 	if err != nil {
 		return err
 	}
@@ -1063,4 +1078,98 @@ func (c *cli) rekey(args []string) error {
 	c.say("Identity %s (%s) now uses durable key %s (%s, %s)", id.Name, agent, j.JKTURN(), newKey.Alg, newKey.Store)
 	c.say("Deleted the old key %s. Remove its enrollment at %s too: AAuth bootstrap has no revocation endpoint.", oldJWK.JKTURN(), a.Provider)
 	return nil
+}
+
+// --- oauth ----------------------------------------------------------------------------------------
+
+func (c *cli) oauth(args []string) error {
+	usage := usageError("usage: agentkey oauth assertion|jwks|set ...")
+	if len(args) == 0 {
+		return usage
+	}
+	switch args[0] {
+	case "assertion":
+		fs := flag.NewFlagSet("assertion", flag.ContinueOnError)
+		key := fs.String("key", "", "the oauth-client key (default: the identity's only one)")
+		aud := fs.String("audience", "", "the aud (default: the key's only allowed audience)")
+		asJSON := fs.Bool("json", false, "print the full answer")
+		pos, err := parse(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if err := want(pos, 1, "oauth assertion ID [--key K] [--audience A]"); err != nil {
+			return err
+		}
+		a, err := oauth.New(core.New(c.ids)).ClientAssertion(pos[0], *key, *aud)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(a, "", "  ")
+			c.say("%s", b)
+		} else {
+			c.say("%s", a.Assertion)
+		}
+		return nil
+	case "jwks":
+		fs := flag.NewFlagSet("jwks", flag.ContinueOnError)
+		key := fs.String("key", "", "one oauth-client key (default: all)")
+		pos, err := parse(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if err := want(pos, 1, "oauth jwks ID [--key K]"); err != nil {
+			return err
+		}
+		jwks, err := oauth.New(core.New(c.ids)).JWKS(pos[0], *key)
+		if err != nil {
+			return err
+		}
+		b, _ := json.MarshalIndent(jwks, "", "  ")
+		c.say("%s", b)
+		return nil
+	case "set":
+		fs := flag.NewFlagSet("set", flag.ContinueOnError)
+		clientID := fs.String("client-id", "", "the client_id the authorization server assigned")
+		maxLifetime := fs.Duration("max-lifetime", 0, "longest assertion lifetime")
+		var audiences multi
+		fs.Var(&audiences, "audience", "an allowed aud (repeatable; replaces the list)")
+		pos, err := parse(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if err := want(pos, 2, "oauth set ID KEY [--client-id ID] [--audience A]... [--max-lifetime D]"); err != nil {
+			return err
+		}
+		id, err := identity.Load(c.ids, pos[0])
+		if err != nil {
+			return err
+		}
+		if k := id.Keys[pos[1]]; k == nil || k.Purpose != identity.PurposeOAuthClient {
+			return fmt.Errorf("identity %s has no oauth-client key %q", id.Name, pos[1])
+		}
+		if id.OAuth == nil {
+			id.OAuth = map[string]*identity.OAuthClient{}
+		}
+		cfg := id.OAuth[pos[1]]
+		if cfg == nil {
+			cfg = &identity.OAuthClient{}
+			id.OAuth[pos[1]] = cfg
+		}
+		if *clientID != "" {
+			cfg.ClientID = *clientID
+		}
+		if len(audiences) > 0 {
+			cfg.Audiences = audiences
+		}
+		if *maxLifetime > 0 {
+			cfg.MaxLifetime = identity.Duration{Duration: *maxLifetime}
+		}
+		if err := id.Save(); err != nil {
+			return err
+		}
+		c.say("Key %s of identity %s: client_id %s, audiences %s", pos[1], id.Name, cfg.ClientID, strings.Join(cfg.Audiences, ", "))
+		return nil
+	}
+	return usage
 }
