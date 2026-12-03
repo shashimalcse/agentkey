@@ -53,6 +53,18 @@ formal/run.sh   # proves every lemma of every model variant (about a minute)
   [CHANGELOG.md](CHANGELOG.md) under an `Unreleased` heading.
 - **Style.** `gofmt` and `go vet` must be clean.
 
+## Releasing
+
+1. Set `Version` in `internal/server/server.go` and move the changelog's `Unreleased` entries
+   under the new version, with the date and a compare link.
+2. Check the archives build: `make dist` (on a Mac, for the Secure Enclave helper).
+3. Tag and push: `git tag v0.7.0 && git push origin v0.7.0`.
+
+The [release workflow](.github/workflows/release.yml) then tests, builds the archives on macOS,
+attests them, and creates the GitHub release with the archives, `SHA256SUMS` and `agentkey.rb`.
+Copy `agentkey.rb` to `Formula/agentkey.rb` in the
+[Homebrew tap](https://github.com/shashimalcse/homebrew-tap).
+
 ## Security issues
 
 Please report vulnerabilities privately; see [Security model](docs/security.md#reporting-a-vulnerability).

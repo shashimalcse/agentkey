@@ -204,10 +204,19 @@ func (c *cli) pid() int {
 	return pid
 }
 
+// start starts agentkeyd in the background. A running agentkeyd older than this agentkey (after an
+// upgrade) is restarted on this version.
 func (c *cli) start() error {
 	if c.answers() {
-		c.say("agentkeyd is already running (pid %d)", c.pid())
-		return nil
+		v := c.daemonVersion()
+		if v == "" || !olderVersion(v, server.Version) {
+			c.say("agentkeyd %s is already running (pid %d)", v, c.pid())
+			return nil
+		}
+		c.say("Restarting agentkeyd %s on %s", v, server.Version)
+		if err := c.stop(); err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(c.data, 0o700); err != nil {
 		return err
@@ -243,6 +252,59 @@ func (c *cli) start() error {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("agentkeyd did not start within 10s; see %s", paths.Log(c.data))
+}
+
+// daemonVersion asks the running agentkeyd for its version ("" if it doesn't answer).
+func (c *cli) daemonVersion() string {
+	hc := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", paths.Socket(c.data))
+		},
+	}}
+	res, err := hc.Get("http://agentkey/v1/health")
+	if err != nil {
+		return ""
+	}
+	defer res.Body.Close()
+	var h struct {
+		Version string `json:"version"`
+	}
+	if json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&h) != nil {
+		return ""
+	}
+	return h.Version
+}
+
+// olderVersion reports whether version a (X.Y.Z) is older than b. Unparsable versions are never
+// older, so a daemon whose version can't be read is left running.
+func olderVersion(a, b string) bool {
+	pa, oka := parseVersion(a)
+	pb, okb := parseVersion(b)
+	if !oka || !okb {
+		return false
+	}
+	for i := range pa {
+		if pa[i] != pb[i] {
+			return pa[i] < pb[i]
+		}
+	}
+	return false
+}
+
+func parseVersion(v string) ([3]int, bool) {
+	var p [3]int
+	parts := strings.Split(strings.TrimPrefix(v, "v"), ".")
+	if len(parts) != 3 {
+		return p, false
+	}
+	for i, s := range parts {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			return p, false
+		}
+		p[i] = n
+	}
+	return p, true
 }
 
 func (c *cli) stop() error {

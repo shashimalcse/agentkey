@@ -356,9 +356,16 @@ func isInput(err error) bool {
 
 // --- listening -------------------------------------------------------------------------------------
 
+// maxSocketPath is the longest unix socket path every supported system takes (sun_path is 104
+// bytes on macOS, 108 on Linux, with a terminating NUL).
+const maxSocketPath = 103
+
 // Listen binds the socket (0600). It refuses when a daemon already answers there and removes a
 // stale socket left by one that died.
 func Listen(path string) (net.Listener, error) {
+	if len(path) > maxSocketPath {
+		return nil, fmt.Errorf("socket path %s is %d bytes, longer than unix sockets allow (%d): use a shorter AGENTKEY_HOME", path, len(path), maxSocketPath)
+	}
 	if _, err := os.Stat(path); err == nil {
 		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
 			c.Close()
