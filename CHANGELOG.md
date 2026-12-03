@@ -4,7 +4,7 @@ All notable changes to agentkey are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/); before 1.0, a minor version may break compatibility.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-03
 
 ### Added
 
@@ -97,6 +97,7 @@ All notable changes to agentkey are listed here. The format follows
 - Identities with file keys, client tokens and an audit log.
 - AAuth enrollment, token refresh and request signing.
 
+[0.7.0]: https://github.com/shashimalcse/agentkey/compare/ce34bac...v0.7.0
 [0.6.0]: https://github.com/shashimalcse/agentkey/compare/4c4892c...ce34bac
 [0.5.0]: https://github.com/shashimalcse/agentkey/compare/a37859f...4c4892c
 [0.4.0]: https://github.com/shashimalcse/agentkey/compare/1623736...a37859f
