@@ -96,7 +96,8 @@ jobs:
           if npm view "@shashimalcse/agentkey@$v" version >/dev/null 2>&1; then
             echo "@shashimalcse/agentkey@$v is already on npm."
           else
-            npm publish dist/npm --provenance --access public
+            # ./ makes it a folder: npm reads "dist/npm" as the GitHub repository dist/npm.
+            npm publish ./dist/npm --provenance --access public
           fi
 
       - name: Publish the GitHub release
