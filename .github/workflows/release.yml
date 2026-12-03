@@ -1,7 +1,12 @@
 # Publishes a release when a version tag (v0.7.0) is pushed: tests, builds the archives on macOS
 # (the Secure Enclave helper needs swiftc), attests where they were built, creates the GitHub
-# release with the archives and SHA256SUMS, and publishes the npm package @shashimalcse/agentkey
-# with the same programs.
+# release as a draft with the archives and SHA256SUMS, publishes the npm package
+# @shashimalcse/agentkey with the same programs, and then publishes the GitHub release.
+#
+# Every publishing step checks what an earlier run already did, so a failed run can be rerun:
+# a published GitHub release ends the job, a version already on npm isn't published again, and a
+# draft's files are replaced only while npm doesn't have that version yet, so the archives and the
+# npm package always hold the same build.
 name: release
 
 on:
@@ -56,19 +61,46 @@ jobs:
         with:
           subject-path: dist/*.tar.gz
 
-      - name: Create the release
+      - name: Create the GitHub release as a draft
+        id: github
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           v=${GITHUB_REF_NAME#v}
-          awk -v h="## [$v]" 'index($0, h) == 1 { on = 1; next } /^## \[/ { on = 0 } on' CHANGELOG.md >notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "agentkey $v" --notes-file notes.md \
-            dist/*.tar.gz dist/SHA256SUMS
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          if [ "$draft" = false ]; then
+            echo "The GitHub release $GITHUB_REF_NAME is already published; nothing to do."
+            echo "published=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$draft" = none ]; then
+            awk -v h="## [$v]" 'index($0, h) == 1 { on = 1; next } /^## \[/ { on = 0 } on' CHANGELOG.md >notes.md
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "agentkey $v" --notes-file notes.md \
+              dist/*.tar.gz dist/SHA256SUMS
+          elif npm view "@shashimalcse/agentkey@$v" version >/dev/null 2>&1; then
+            # npm has this version from an earlier run: keep the draft's archives, which match it.
+            echo "npm already has $v; keeping the draft's files."
+          else
+            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --clobber
+          fi
 
       # NPM_TOKEN is an npm automation token for @shashimalcse/agentkey. Once the package has a
       # trusted publisher on npmjs.com (this repository and release.yml), npm authenticates with
       # this job's OIDC token instead, and NODE_AUTH_TOKEN and the secret can be removed.
       - name: Publish to npm
+        if: steps.github.outputs.published != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish dist/npm --provenance --access public
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          if npm view "@shashimalcse/agentkey@$v" version >/dev/null 2>&1; then
+            echo "@shashimalcse/agentkey@$v is already on npm."
+          else
+            npm publish dist/npm --provenance --access public
+          fi
+
+      - name: Publish the GitHub release
+        if: steps.github.outputs.published != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false --latest
