@@ -1,0 +1,741 @@
+// agentkey: an agent's keys, held by a per-user service that performs typed signing operations
+// for AAuth (and, later, OAuth private_key_jwt and DPoP). agentkeyd is `agentkey serve`.
+//
+//	agentkey serve | start | stop | status [ID]
+//	agentkey identity create|list|show ID
+//	agentkey aauth enroll ID --provider URL --code CODE [--name NAME] [--alg Ed25519|ES256]
+//	agentkey aauth import ID DIR            (a durable.key + enrollment.json folder)
+//	agentkey aauth servers ID [list|add|remove|set] [URL...]
+//	agentkey grant ID --client NAME [--out FILE]
+//	agentkey revoke ID --client NAME
+//	agentkey retire ID [--yes]
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/aauth-dev/aauth-go/agentprovider"
+	"github.com/shashimalcse/agentkey/internal/aauthop"
+	"github.com/shashimalcse/agentkey/internal/identity"
+	"github.com/shashimalcse/agentkey/internal/keystore"
+	"github.com/shashimalcse/agentkey/internal/paths"
+	"github.com/shashimalcse/agentkey/internal/server"
+)
+
+const durableKeyName = "aauth-durable"
+
+type usageError string
+
+func (e usageError) Error() string { return string(e) }
+
+func main() {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "agentkey:", err)
+		var u usageError
+		if errors.As(err, &u) {
+			os.Exit(2)
+		}
+		os.Exit(1)
+	}
+}
+
+func run(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return usageError("usage: agentkey serve|start|stop|status|identity|aauth|grant|revoke|retire|version")
+	}
+	data, err := paths.DataDir()
+	if err != nil {
+		return err
+	}
+	c := &cli{data: data, ids: paths.Identities(data), out: out}
+	switch args[0] {
+	case "serve":
+		return c.serve()
+	case "start":
+		return c.start()
+	case "stop":
+		return c.stop()
+	case "status":
+		return c.status(args[1:])
+	case "identity":
+		return c.identity(args[1:])
+	case "aauth":
+		return c.aauth(args[1:])
+	case "grant":
+		return c.grant(args[1:])
+	case "revoke":
+		return c.revoke(args[1:])
+	case "retire":
+		return c.retire(args[1:])
+	case "version":
+		fmt.Fprintln(out, "agentkey", server.Version)
+		return nil
+	default:
+		return usageError("unknown command " + args[0])
+	}
+}
+
+type cli struct {
+	data, ids string
+	out       io.Writer
+}
+
+func (c *cli) say(format string, a ...any) { fmt.Fprintf(c.out, format+"\n", a...) }
+
+// parse lets flags and positional arguments mix ("enroll my-agent --code X").
+func parse(fs *flag.FlagSet, args []string) ([]string, error) {
+	fs.SetOutput(io.Discard)
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, usageError(err.Error())
+		}
+		if fs.NArg() == 0 {
+			return pos, nil
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+}
+
+func want(pos []string, n int, usage string) error {
+	if len(pos) != n {
+		return usageError("usage: agentkey " + usage)
+	}
+	return nil
+}
+
+// --- daemon -------------------------------------------------------------------------------------
+
+func (c *cli) serve() error {
+	if err := os.MkdirAll(c.data, 0o700); err != nil {
+		return err
+	}
+	logger := log.New(os.Stderr, "", log.LstdFlags)
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return err
+	}
+	admin := "akadmin_" + hex.EncodeToString(raw)
+	sock := paths.Socket(c.data)
+	l, err := server.Listen(sock)
+	if err != nil {
+		return err
+	}
+	if err := identity.WritePrivate(paths.AdminToken(c.data), []byte(admin)); err != nil {
+		return err
+	}
+	if err := identity.WritePrivate(paths.PIDFile(c.data), []byte(strconv.Itoa(os.Getpid()))); err != nil {
+		return err
+	}
+	srv := &server.Server{Identities: c.ids, AdminToken: admin, Logger: logger}
+	hs := &http.Server{Handler: srv.Handler(), ConnContext: server.ConnContext, ReadHeaderTimeout: 10 * time.Second}
+	done := make(chan os.Signal, 1)
+	signal.Notify(done, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	go func() {
+		<-done
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(ctx)
+	}()
+	logger.Printf("agentkeyd %s on %s (data %s)", server.Version, sock, c.data)
+	err = hs.Serve(l)
+	os.Remove(sock)
+	os.Remove(paths.PIDFile(c.data))
+	os.Remove(paths.AdminToken(c.data))
+	logger.Printf("stopped")
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func (c *cli) answers() bool {
+	conn, err := net.DialTimeout("unix", paths.Socket(c.data), time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+func (c *cli) pid() int {
+	data, err := os.ReadFile(paths.PIDFile(c.data))
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || syscall.Kill(pid, 0) != nil {
+		return 0
+	}
+	return pid
+}
+
+func (c *cli) start() error {
+	if c.answers() {
+		c.say("agentkeyd is already running (pid %d)", c.pid())
+		return nil
+	}
+	if err := os.MkdirAll(c.data, 0o700); err != nil {
+		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	logf, err := os.OpenFile(paths.Log(c.data), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer logf.Close()
+	cmd := exec.Command(self, "serve")
+	cmd.Stdout, cmd.Stderr, cmd.Stdin = logf, logf, nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // outlives the caller
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-exited:
+			return fmt.Errorf("agentkeyd exited (%v); see %s", err, paths.Log(c.data))
+		default:
+		}
+		if c.answers() {
+			c.say("Started agentkeyd (pid %d) on %s", cmd.Process.Pid, paths.Socket(c.data))
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("agentkeyd did not start within 10s; see %s", paths.Log(c.data))
+}
+
+func (c *cli) stop() error {
+	pid := c.pid()
+	if pid == 0 {
+		if c.answers() {
+			return errors.New("a daemon answers on the socket but the pid file names no live process: stop it by hand")
+		}
+		c.say("agentkeyd is not running")
+		return nil
+	}
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		return err
+	}
+	for i := 0; i < 100; i++ {
+		if c.pid() == 0 && !c.answers() {
+			c.say("Stopped agentkeyd (pid %d)", pid)
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("agentkeyd (pid %d) did not stop within 10s", pid)
+}
+
+// --- status ---------------------------------------------------------------------------------------
+
+func (c *cli) status(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	running := c.answers()
+	names := pos
+	if len(names) == 0 {
+		if names, err = identity.List(c.ids); err != nil {
+			return err
+		}
+	}
+	report := map[string]any{"data_dir": c.data, "socket": paths.Socket(c.data), "running": running, "pid": c.pid()}
+	var ids []map[string]any
+	problem := false
+	for _, name := range names {
+		id, err := identity.Load(c.ids, name)
+		if err != nil {
+			return err
+		}
+		ids = append(ids, c.describe(id, running))
+		if id.AAuth == nil || id.AAuth.Agent == "" {
+			problem = true
+		}
+	}
+	report["identities"] = ids
+	if *asJSON {
+		enc := json.NewEncoder(c.out)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return err
+		}
+	} else {
+		c.printStatus(report)
+	}
+	if len(pos) > 0 && problem {
+		return errors.New("identity is not enrolled with an AAuth provider")
+	}
+	return nil
+}
+
+func (c *cli) describe(id *identity.Identity, running bool) map[string]any {
+	d := map[string]any{"name": id.Name, "dir": id.Dir()}
+	keys := map[string]any{}
+	for name, k := range id.Keys {
+		entry := map[string]any{"purpose": k.Purpose, "alg": k.Alg, "store": k.Store, "hardware": k.Hardware}
+		if j, err := keystore.JWK(k.PublicJWK); err == nil {
+			entry["thumbprint_urn"] = agentprovider.JKTURN(j)
+		}
+		keys[name] = entry
+	}
+	d["keys"] = keys
+	if clients, err := id.Clients(); err == nil {
+		names := make([]string, 0, len(clients))
+		for n := range clients {
+			names = append(names, n)
+		}
+		slices.Sort(names)
+		d["clients"] = names
+	}
+	if a := id.AAuth; a != nil {
+		aa := map[string]any{"provider": a.Provider, "agent": a.Agent, "durable_key": a.DurableKey, "servers": a.Servers}
+		if running {
+			if info, err := c.daemonIdentity(id.Name); err == nil {
+				if inner, ok := info["aauth"].(map[string]any); ok {
+					aa["token_expires_at"] = inner["token_expires_at"]
+				}
+			}
+		}
+		d["aauth"] = aa
+	}
+	return d
+}
+
+func (c *cli) printStatus(r map[string]any) {
+	if r["running"].(bool) {
+		c.say("agentkeyd   running (pid %v) on %s", r["pid"], r["socket"])
+	} else {
+		c.say("agentkeyd   not running (agentkey start; adapters start it on first use)")
+	}
+	ids, _ := r["identities"].([]map[string]any)
+	if len(ids) == 0 {
+		c.say("identities  none (agentkey aauth enroll ID --provider URL --code CODE)")
+	}
+	for _, d := range ids {
+		c.say("")
+		c.say("identity    %s   (%s)", d["name"], d["dir"])
+		if a, ok := d["aauth"].(map[string]any); ok {
+			c.say("  agent     %v via %v", a["agent"], a["provider"])
+			if exp, ok := a["token_expires_at"].(float64); ok && exp > 0 {
+				left := time.Until(time.Unix(int64(exp), 0)).Round(time.Minute)
+				c.say("  token     expires %s (%s left)", time.Unix(int64(exp), 0).Format("2006-01-02 15:04:05"), left)
+			} else if r["running"].(bool) {
+				c.say("  token     none yet (fetched on first use)")
+			}
+			servers, _ := a["servers"].([]string)
+			if len(servers) == 0 {
+				c.say("  servers   none (agentkey aauth servers %s add URL)", d["name"])
+			}
+			for i, s := range servers {
+				label := "  servers  "
+				if i > 0 {
+					label = "           "
+				}
+				c.say("%s %s", label, s)
+			}
+		} else {
+			c.say("  aauth     not enrolled")
+		}
+		keys, _ := d["keys"].(map[string]any)
+		for name, k := range keys {
+			km := k.(map[string]any)
+			note := ""
+			if !km["hardware"].(bool) {
+				note = "  (a file: it can be copied)"
+			}
+			c.say("  key       %s: %v %v in %v%s", name, km["purpose"], km["alg"], km["store"], note)
+			if urn, ok := km["thumbprint_urn"]; ok {
+				c.say("            %v", urn)
+			}
+		}
+		clients, _ := d["clients"].([]string)
+		c.say("  clients   %s", strings.Join(clients, ", "))
+	}
+}
+
+func (c *cli) daemonIdentity(name string) (map[string]any, error) {
+	token, err := os.ReadFile(paths.AdminToken(c.data))
+	if err != nil {
+		return nil, err
+	}
+	hc := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", paths.Socket(c.data))
+		}}}
+	req, _ := http.NewRequest("GET", "http://agentkeyd/v1/identities/"+name, nil)
+	req.Header.Set("Authorization", "AgentKey "+strings.TrimSpace(string(token)))
+	res, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	var out map[string]any
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%v", out["error"])
+	}
+	return out, nil
+}
+
+// --- identity -------------------------------------------------------------------------------------
+
+func (c *cli) identity(args []string) error {
+	if len(args) == 0 {
+		return usageError("usage: agentkey identity create|list|show ID")
+	}
+	switch args[0] {
+	case "create":
+		if err := want(args[1:], 1, "identity create ID"); err != nil {
+			return err
+		}
+		id, err := identity.Create(c.ids, args[1])
+		if err != nil {
+			return err
+		}
+		c.say("Created identity %s in %s", id.Name, id.Dir())
+		return nil
+	case "list":
+		names, err := identity.List(c.ids)
+		if err != nil {
+			return err
+		}
+		for _, n := range names {
+			c.say("%s", n)
+		}
+		return nil
+	case "show":
+		return c.status(append(args[1:], "--json"))
+	default:
+		return usageError("usage: agentkey identity create|list|show ID")
+	}
+}
+
+func (c *cli) loadOrCreate(name string) (*identity.Identity, error) {
+	id, err := identity.Load(c.ids, name)
+	if errors.Is(err, identity.ErrNotFound) {
+		return identity.Create(c.ids, name)
+	}
+	return id, err
+}
+
+// --- aauth ----------------------------------------------------------------------------------------
+
+func (c *cli) aauth(args []string) error {
+	if len(args) == 0 {
+		return usageError("usage: agentkey aauth enroll|import|servers ...")
+	}
+	switch args[0] {
+	case "enroll":
+		return c.enroll(args[1:])
+	case "import":
+		return c.importAAuth(args[1:])
+	case "servers":
+		return c.servers(args[1:])
+	default:
+		return usageError("usage: agentkey aauth enroll|import|servers ...")
+	}
+}
+
+func (c *cli) enroll(args []string) error {
+	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
+	provider := fs.String("provider", "", "agent provider URL")
+	code := fs.String("code", "", "one-time enrollment code")
+	name := fs.String("name", "", "agent name (default: the identity's name)")
+	alg := fs.String("alg", keystore.AlgEd25519, "Ed25519 or ES256")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := want(pos, 1, "aauth enroll ID --provider URL --code CODE [--name NAME]"); err != nil {
+		return err
+	}
+	if *provider == "" || *code == "" {
+		return usageError("--provider and --code are required")
+	}
+	id, err := c.loadOrCreate(pos[0])
+	if err != nil {
+		return err
+	}
+	if id.AAuth != nil && id.AAuth.Agent != "" {
+		return fmt.Errorf("identity %s is already enrolled as %s (retire it first)", id.Name, id.AAuth.Agent)
+	}
+	if id.Keys[durableKeyName] != nil {
+		return fmt.Errorf("identity %s already has a %s key", id.Name, durableKeyName)
+	}
+	key, err := keystore.CreateFile(id.Dir(), durableKeyName, *alg)
+	if err != nil {
+		return err
+	}
+	agentName := *name
+	if agentName == "" {
+		agentName = id.Name
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	agent, err := aauthop.Enroll(ctx, *provider, key.Signer, map[string]string{"enroll_code": *code, "name": agentName})
+	if err != nil {
+		_ = keystore.Delete(key.URI) // the provider never accepted this key: don't keep it
+		return fmt.Errorf("enrollment refused: %w", err)
+	}
+	c.setDurable(id, key)
+	id.AAuth = &identity.AAuth{Provider: *provider, Agent: agent, DurableKey: durableKeyName}
+	if err := id.Save(); err != nil {
+		return err
+	}
+	j, _ := keystore.JWK(key.PublicJWK)
+	c.say("Enrolled identity %s as %s with %s", id.Name, agent, *provider)
+	c.say("Durable key %s (%s, %s)", agentprovider.JKTURN(j), key.Alg, key.Store)
+	c.say("Next: agentkey aauth servers %s add URL; agentkey grant %s --client NAME", id.Name, id.Name)
+	return nil
+}
+
+func (c *cli) setDurable(id *identity.Identity, key *keystore.Created) {
+	id.Keys[durableKeyName] = &identity.Key{Purpose: identity.PurposeAAuthDurable, URI: key.URI, Alg: key.Alg,
+		Store: key.Store, Hardware: key.Hardware, PublicJWK: key.PublicJWK, Created: time.Now().UTC().Truncate(time.Second)}
+}
+
+// importAAuth takes over an existing enrolled identity folder:
+// durable.key (PKCS#8 PEM) and enrollment.json {agent_provider, agent}.
+func (c *cli) importAAuth(args []string) error {
+	pos, err := parse(flag.NewFlagSet("import", flag.ContinueOnError), args)
+	if err != nil {
+		return err
+	}
+	if err := want(pos, 2, "aauth import ID DIR"); err != nil {
+		return err
+	}
+	src, err := filepath.Abs(pos[1])
+	if err != nil {
+		return err
+	}
+	var enr struct {
+		Provider string `json:"agent_provider"`
+		Agent    string `json:"agent"`
+	}
+	data, err := os.ReadFile(filepath.Join(src, "enrollment.json"))
+	if err != nil {
+		return fmt.Errorf("%s is not an identity folder: %w", src, err)
+	}
+	if err := json.Unmarshal(data, &enr); err != nil || enr.Provider == "" || enr.Agent == "" {
+		return fmt.Errorf("%s/enrollment.json is not usable", src)
+	}
+	for _, sock := range []string{"aauthd.sock"} {
+		if conn, err := net.DialTimeout("unix", filepath.Join(src, sock), time.Second); err == nil {
+			conn.Close()
+			return fmt.Errorf("a daemon is serving %s: stop it first", src)
+		}
+	}
+	id, err := c.loadOrCreate(pos[0])
+	if err != nil {
+		return err
+	}
+	if id.AAuth != nil || id.Keys[durableKeyName] != nil {
+		return fmt.Errorf("identity %s already has an AAuth identity", id.Name)
+	}
+	key, err := keystore.AdoptFile(filepath.Join(src, "durable.key"), id.Dir(), durableKeyName)
+	if err != nil {
+		return err
+	}
+	c.setDurable(id, key)
+	id.AAuth = &identity.AAuth{Provider: enr.Provider, Agent: enr.Agent, DurableKey: durableKeyName}
+	if err := id.Save(); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(src, "enrollment.json"))
+	c.say("Imported %s into identity %s (%s)", enr.Agent, id.Name, id.Dir())
+	if left, _ := os.ReadDir(src); len(left) > 0 {
+		var names []string
+		for _, e := range left {
+			names = append(names, e.Name())
+		}
+		c.say("Left in %s: %s (no key material)", src, strings.Join(names, ", "))
+	}
+	return nil
+}
+
+func (c *cli) servers(args []string) error {
+	pos, err := parse(flag.NewFlagSet("servers", flag.ContinueOnError), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return usageError("usage: agentkey aauth servers ID [list|add|remove|set] [URL...]")
+	}
+	id, err := identity.Load(c.ids, pos[0])
+	if err != nil {
+		return err
+	}
+	if id.AAuth == nil {
+		return fmt.Errorf("identity %s is not enrolled with an AAuth provider", id.Name)
+	}
+	op, urls := "list", []string(nil)
+	if len(pos) > 1 {
+		op, urls = pos[1], pos[2:]
+	}
+	cur := id.AAuth.Servers
+	switch op {
+	case "list":
+		for _, s := range cur {
+			c.say("%s", s)
+		}
+		return nil
+	case "add":
+		for _, u := range urls {
+			if !slices.Contains(cur, u) {
+				cur = append(cur, u)
+			}
+		}
+	case "remove":
+		cur = slices.DeleteFunc(slices.Clone(cur), func(s string) bool { return slices.Contains(urls, s) })
+	case "set":
+		cur = slices.Clone(urls)
+	default:
+		return usageError("usage: agentkey aauth servers ID [list|add|remove|set] [URL...]")
+	}
+	if err := aauthop.ValidateServers(cur); err != nil {
+		return err
+	}
+	if slices.Equal(cur, id.AAuth.Servers) {
+		return nil // unchanged: don't touch the file (the daemon reloads on change)
+	}
+	id.AAuth.Servers = cur
+	if err := id.Save(); err != nil {
+		return err
+	}
+	c.say("Identity %s signs for: %s", id.Name, strings.Join(cur, ", "))
+	return nil
+}
+
+// --- clients --------------------------------------------------------------------------------------
+
+func (c *cli) grant(args []string) error {
+	fs := flag.NewFlagSet("grant", flag.ContinueOnError)
+	client := fs.String("client", "", "client name, e.g. my-agent")
+	outFile := fs.String("out", "", "write the token to this file (0600) instead of printing it")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := want(pos, 1, "grant ID --client NAME [--out FILE]"); err != nil {
+		return err
+	}
+	if *client == "" {
+		return usageError("--client is required")
+	}
+	id, err := identity.Load(c.ids, pos[0])
+	if err != nil {
+		return err
+	}
+	token, err := id.Grant(*client)
+	if err != nil {
+		return err
+	}
+	if *outFile == "" {
+		fmt.Fprintln(c.out, token)
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(*outFile), 0o700); err != nil {
+		return err
+	}
+	if err := identity.WritePrivate(*outFile, []byte(token)); err != nil {
+		return err
+	}
+	c.say("Granted client %s on identity %s; token in %s", *client, id.Name, *outFile)
+	return nil
+}
+
+func (c *cli) revoke(args []string) error {
+	fs := flag.NewFlagSet("revoke", flag.ContinueOnError)
+	client := fs.String("client", "", "client name")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := want(pos, 1, "revoke ID --client NAME"); err != nil {
+		return err
+	}
+	id, err := identity.Load(c.ids, pos[0])
+	if err != nil {
+		return err
+	}
+	ok, err := id.Revoke(*client)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("identity %s has no client %q", id.Name, *client)
+	}
+	c.say("Revoked client %s on identity %s", *client, id.Name)
+	return nil
+}
+
+func (c *cli) retire(args []string) error {
+	fs := flag.NewFlagSet("retire", flag.ContinueOnError)
+	yes := fs.Bool("yes", false, "do not ask")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := want(pos, 1, "retire ID [--yes]"); err != nil {
+		return err
+	}
+	id, err := identity.Load(c.ids, pos[0])
+	if err != nil {
+		return err
+	}
+	if !*yes {
+		fmt.Fprintf(c.out, "Delete identity %s and its keys? This cannot be undone. [y/N] ", id.Name)
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
+			c.say("Nothing changed")
+			return nil
+		}
+	}
+	for _, k := range id.Keys {
+		if err := keystore.Delete(k.URI); err != nil {
+			return fmt.Errorf("deleting key %s: %w", k.URI, err)
+		}
+	}
+	if err := os.RemoveAll(id.Dir()); err != nil {
+		return err
+	}
+	c.say("Retired identity %s: its keys are deleted.", id.Name)
+	if a := id.AAuth; a != nil && a.Agent != "" {
+		c.say("The provider (%s) still lists %s: AAuth bootstrap defines no revocation endpoint,", a.Provider, a.Agent)
+		c.say("so remove it there too. Tokens already issued stay valid until they expire.")
+	}
+	return nil
+}
